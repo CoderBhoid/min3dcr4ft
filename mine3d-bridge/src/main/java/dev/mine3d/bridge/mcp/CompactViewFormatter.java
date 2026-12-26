@@ -198,16 +198,16 @@ public final class CompactViewFormatter {
                 && ((entry.solidFooting() && entry.headroom() < 2) || (up == 0 && entry.dropDepth() == 0))) {
                 candidateRank = 3;
                 symbol = '#';
-            } else if (up == 1 && entry.walkable()) {
+            } else if (up == 0 && entry.walkable()) {
                 candidateRank = 4;
                 symbol = '^';
-            } else if (up == 0 && entry.walkable() && (entry.dropDepth() < 1 || entry.dropDepth() > 3)) {
+            } else if (up == -1 && entry.walkable() && (entry.dropDepth() < 1 || entry.dropDepth() > 3)) {
                 candidateRank = 5;
                 symbol = '.';
-            } else if ((up <= -1 && up >= -3 && entry.walkable()) || (entry.dropDepth() >= 1 && entry.dropDepth() <= 3)) {
+            } else if ((up <= -2 && up >= -4 && entry.walkable()) || (entry.dropDepth() >= 1 && entry.dropDepth() <= 3)) {
                 candidateRank = 6;
                 symbol = 'v';
-            } else if (up >= 2 && entry.walkable()) {
+            } else if (up >= 1 && entry.walkable()) {
                 candidateRank = 7;
                 symbol = '^';
             } else {

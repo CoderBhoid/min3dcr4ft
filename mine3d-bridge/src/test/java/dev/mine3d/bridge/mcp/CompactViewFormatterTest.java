@@ -54,17 +54,20 @@ class CompactViewFormatterTest {
         for (int f = -5; f <= 5; f++) {
             for (int r = -5; r <= 5; r++) {
                 for (int u = -4; u <= 4; u++) {
-                    if ((f == 2 && r == -1 && u == 0) || (f == 3 && r == 0 && u == 0)) {
+                    if (u >= 0) {
+                        continue;
+                    }
+                    if ((f == 2 && r == -1 && u == -1) || (f == 3 && r == 0 && u == -1)) {
                         continue;
                     }
                     inner.add(new EgoView.EgoInnerEntry(
                         new RelativeVec3(f, r, u),
                         origin.add(f, u, r),
-                        u == 0 ? "minecraft:grass_block" : "minecraft:stone",
-                        u == 0,
-                        u == 0,
+                        u == -1 ? "minecraft:grass_block" : "minecraft:stone",
+                        u == -1,
+                        u == -1,
                         0,
-                        u == 0 ? 3 : 0,
+                        u == -1 ? 3 : 0,
                         false,
                         null,
                         null
@@ -72,16 +75,15 @@ class CompactViewFormatterTest {
                 }
             }
         }
-        // Special cells covering every legend symbol and verifying priority
         inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(0, 0, 0), origin, "minecraft:lava", false, false, 5, 0, true, HazardKind.LAVA, null));
         inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(1, 0, 0), origin.add(1, 0, 0), "minecraft:stone", false, true, 0, 0, false, null, null));
-        inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(2, 0, 1), origin.add(2, 1, 0), "minecraft:grass_block", true, true, 0, 3, false, null, null));
-        inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(3, 0, -1), origin.add(3, -1, 0), "minecraft:dirt", true, true, 0, 3, false, null, null));
+        inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(2, 0, 0), origin.add(2, 0, 0), "minecraft:grass_block", true, true, 0, 3, false, null, null));
+        inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(3, 0, -2), origin.add(3, -2, 0), "minecraft:dirt", true, true, 0, 3, false, null, null));
         inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(3, 1, 0), origin.add(3, 0, 1), "minecraft:water", false, false, 0, 3, true, null, null));
         inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(4, 0, -1), origin.add(4, -1, 0), "minecraft:lava", false, false, 0, 2, true, HazardKind.LAVA, null));
         inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(4, 0, 0), origin.add(4, 0, 0), "minecraft:stone", false, true, 0, 0, false, null, null));
-        inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(4, 1, 0), origin.add(4, 0, 1), "minecraft:air", true, false, 4, 3, false, null, null));
-        inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(2, -1, 0), origin.add(2, 0, -1), "minecraft:oak_planks", true, true, 2, 3, false, null, null));
+        inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(4, 1, 0), origin.add(4, 0, 1), "minecraft:air", false, false, 4, 3, false, null, null));
+        inner.add(new EgoView.EgoInnerEntry(new RelativeVec3(2, -1, 0), origin.add(2, 0, -1), "minecraft:air", false, false, 2, 3, false, null, null));
 
         List<EgoView.EgoMidVoxel> mid = new ArrayList<>();
         for (int i = 0; i < 200; i++) {
@@ -154,13 +156,14 @@ class CompactViewFormatterTest {
         assertEquals('!', rowF4.charAt(5), "Hazard at up=-1 must beat wall at up=0: " + rowF4);
         assertEquals('!', rowF4.charAt(6), "dropDepth>=4 must render '!': " + rowF4);
         String rowF3 = extractGridRow(out, 3);
-        assertEquals('v', rowF3.charAt(5), "Safe drop at up=-1 should render 'v': " + rowF3);
+        assertEquals('v', rowF3.charAt(5), "Safe drop supporting block at up=-2 should render 'v': " + rowF3);
         assertEquals('~', rowF3.charAt(6), "Fluid should render '~': " + rowF3);
         String rowF2 = extractGridRow(out, 2);
         assertEquals('v', rowF2.charAt(4), "dropDepth 1..3 should render 'v': " + rowF2);
-        assertEquals('^', rowF2.charAt(5), "Step-up at up=1 should render '^': " + rowF2);
+        assertEquals('^', rowF2.charAt(5), "Step-up block at up=0 (walkable) should render '^': " + rowF2);
         String rowF1 = extractGridRow(out, 1);
         assertEquals('#', rowF1.charAt(5), "Blocking wall should render '#': " + rowF1);
+        assertEquals('.', rowF1.charAt(4), "Flat walkable supporting block at up=-1 should render '.': " + rowF1);
         String rowF0 = extractGridRow(out, 0);
         assertEquals('@', rowF0.charAt(5), "Self must always render '@': " + rowF0);
 
