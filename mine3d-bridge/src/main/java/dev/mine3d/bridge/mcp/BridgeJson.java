@@ -2,6 +2,7 @@ package dev.mine3d.bridge.mcp;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import dev.mine3d.bridge.runtime.BodyStatusSnapshot;
 import dev.mine3d.bridge.runtime.InventorySlot;
 import dev.mine3d.bridge.runtime.LidarHit;
 import dev.mine3d.bridge.runtime.LidarResult;
@@ -183,6 +184,25 @@ final class BridgeJson {
         obj.add("inventory", inv);
         obj.addProperty("tick", status.tick());
         obj.addProperty("worldId", status.worldId());
+        return obj;
+    }
+
+    static JsonObject bodyStatus(BodyStatusSnapshot status) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("state", status.state());
+        obj.addProperty("goalSummary", status.goalSummary());
+        if (status.currentWaypoint() != null) {
+            obj.add("currentWaypoint", pos(status.currentWaypoint()));
+        }
+        obj.addProperty("remainingWaypoints", status.remainingWaypoints());
+        obj.addProperty("stuckRetries", status.stuckRetries());
+        if (status.activeReflex() != null) {
+            obj.addProperty("activeReflex", status.activeReflex());
+        }
+        if (status.lastInterruptReason() != null) {
+            obj.addProperty("lastInterruptReason", status.lastInterruptReason());
+        }
+        obj.addProperty("goalElapsedTicks", status.goalElapsedTicks());
         return obj;
     }
 }

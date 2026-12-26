@@ -1,5 +1,7 @@
 package dev.mine3d.bridge.runtime;
 
+import dev.mine3d.body.Goal;
+import dev.mine3d.bridge.spi.ToolResult;
 import dev.mine3d.spatial.EgoView;
 import dev.mine3d.spatial.EphemeralEventBuffer;
 import dev.mine3d.spatial.SpatialMemoryStore;
@@ -24,4 +26,10 @@ public interface Mine3DWorldBridge {
     CompletableFuture<LidarResult> lidarScan(LidarRequest request);
 
     CompletableFuture<Void> sendChat(String sanitizedMessage);
+
+    ToolResult submitGoal(Goal goal);
+
+    ToolResult stopAction();
+
+    BodyStatusSnapshot bodyStatus();
 }

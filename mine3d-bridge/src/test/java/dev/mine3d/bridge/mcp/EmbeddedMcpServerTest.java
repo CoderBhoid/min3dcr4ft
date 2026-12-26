@@ -4,6 +4,8 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import dev.mine3d.body.Goal;
+import dev.mine3d.bridge.runtime.BodyStatusSnapshot;
 import dev.mine3d.bridge.runtime.InventorySlot;
 import dev.mine3d.bridge.runtime.LidarHit;
 import dev.mine3d.bridge.runtime.LidarRequest;
@@ -11,6 +13,7 @@ import dev.mine3d.bridge.runtime.LidarResult;
 import dev.mine3d.bridge.runtime.Mine3DWorldBridge;
 import dev.mine3d.bridge.runtime.PlayerStatusSnapshot;
 import dev.mine3d.bridge.spi.AddonRegistry;
+import dev.mine3d.bridge.spi.ToolResult;
 import dev.mine3d.spatial.BlockPos3i;
 import dev.mine3d.spatial.CellKey;
 import dev.mine3d.spatial.DimensionId;
@@ -74,7 +77,7 @@ class EmbeddedMcpServerTest {
     }
 
     @Test
-    void servesMcpLifecycleAllEightToolsSseRateLimitAndReleasesPort() throws Exception {
+    void servesMcpLifecycleAllFourteenToolsSseRateLimitAndReleasesPort() throws Exception {
         FakeWorldBridge bridge = new FakeWorldBridge();
         AddonRegistry registry = new AddonRegistry();
         McpServerConfig config = new McpServerConfig(
@@ -158,10 +161,22 @@ class EmbeddedMcpServerTest {
                 "find_flat_site",
                 "tag_landmark",
                 "get_inventory_and_status",
-                "send_chat"
+                "send_chat",
+                "move_to",
+                "follow_entity",
+                "explore_radius",
+                "gather_resource",
+                "stop_action",
+                "get_body_status"
             ), toolNames);
 
-            JsonObject ego = callToolOk(client, base, sessionId, 10, "get_ego_view", "{}");
+            JsonObject egoCompactResult = callToolRaw(client, base, sessionId, 10, "get_ego_view", "{}");
+            assertFalse(egoCompactResult.get("isError").getAsBoolean());
+            String egoCompactText = egoCompactResult.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
+            assertTrue(egoCompactText.length() <= CompactViewFormatter.DEFAULT_EGO_MAX_CHARS);
+            assertTrue(egoCompactText.contains("@"), egoCompactText);
+
+            JsonObject ego = callToolOk(client, base, sessionId, 101, "get_ego_view", "{\"detail\":\"raw\"}");
             assertEquals(64, ego.getAsJsonObject("agentPos").get("y").getAsInt());
             assertEquals("EAST", ego.get("facing").getAsString());
             assertEquals(1, ego.getAsJsonArray("inner").size());
@@ -171,8 +186,15 @@ class EmbeddedMcpServerTest {
             assertEquals("camp", tagged.get("name").getAsString());
             assertTrue(bridge.spatialStore().getLandmark("camp").isPresent());
 
-            JsonObject mapQuery = callToolOk(client, base, sessionId, 12, "query_spatial_map",
+            JsonObject mapCompactResult = callToolRaw(client, base, sessionId, 12, "query_spatial_map",
                 "{\"landmark\":\"camp\",\"radius\":24,\"filter\":\"flat_clearing\"}");
+            assertFalse(mapCompactResult.get("isError").getAsBoolean());
+            String mapCompactText = mapCompactResult.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
+            assertTrue(mapCompactText.length() <= CompactViewFormatter.DEFAULT_MAP_MAX_CHARS);
+            assertTrue(mapCompactText.contains("(0,4,0)"), mapCompactText);
+
+            JsonObject mapQuery = callToolOk(client, base, sessionId, 121, "query_spatial_map",
+                "{\"landmark\":\"camp\",\"radius\":24,\"filter\":\"flat_clearing\",\"detail\":\"raw\"}");
             assertEquals(1, mapQuery.get("count").getAsInt());
 
             bridge.eventBuffer().push(new WorldEvent.AudioPing("minecraft:entity.zombie.ambient", "left", 6.5, 100L));
@@ -208,6 +230,40 @@ class EmbeddedMcpServerTest {
             JsonObject blockedChat = callToolRaw(client, base, sessionId, 19, "send_chat",
                 "{\"message\":\"/op hacker\"}");
             assertTrue(blockedChat.get("isError").getAsBoolean());
+
+            JsonObject moveTo = callToolOk(client, base, sessionId, 191, "move_to",
+                "{\"x\":12,\"y\":65,\"z\":-4,\"arrival_radius\":2.0}");
+            assertTrue(moveTo.get("accepted").getAsBoolean());
+            assertEquals(new Goal.TravelTo(OVERWORLD, new BlockPos3i(12, 65, -4), 2.0), bridge.lastGoal.get());
+
+            JsonObject follow = callToolOk(client, base, sessionId, 192, "follow_entity",
+                "{\"entity_id\":\"villager-1\",\"distance\":4.5}");
+            assertTrue(follow.get("accepted").getAsBoolean());
+            assertEquals(new Goal.FollowEntity("villager-1", 4.5), bridge.lastGoal.get());
+
+            JsonObject explore = callToolOk(client, base, sessionId, 193, "explore_radius",
+                "{\"radius\":32}");
+            assertTrue(explore.get("accepted").getAsBoolean());
+            assertEquals(new Goal.ExploreRadius(new BlockPos3i(2, 64, 3), 32), bridge.lastGoal.get());
+
+            JsonObject gather = callToolOk(client, base, sessionId, 194, "gather_resource",
+                "{\"item_id\":\"minecraft:oak_log\",\"count\":8}");
+            assertTrue(gather.get("accepted").getAsBoolean());
+            assertEquals(new Goal.GatherMaterials(Map.of("minecraft:oak_log", 8)), bridge.lastGoal.get());
+
+            bridge.currentBodyStatus.set(new BodyStatusSnapshot(
+                "GATHERING", "GatherMaterials(oak_log x8)", new BlockPos3i(5, 64, 5), 3, 1, "AVOID_FIRE", null, 12L
+            ));
+            JsonObject bodyStatus = callToolOk(client, base, sessionId, 195, "get_body_status", "{}");
+            assertEquals("GATHERING", bodyStatus.get("state").getAsString());
+            assertEquals(3, bodyStatus.get("remainingWaypoints").getAsInt());
+            assertEquals(1, bodyStatus.get("stuckRetries").getAsInt());
+            assertEquals("AVOID_FIRE", bodyStatus.get("activeReflex").getAsString());
+            assertEquals(5, bodyStatus.getAsJsonObject("currentWaypoint").get("x").getAsInt());
+
+            JsonObject stopped = callToolOk(client, base, sessionId, 196, "stop_action", "{}");
+            assertTrue(stopped.get("stopped").getAsBoolean());
+            assertEquals(1, bridge.stopActionCalls.get());
 
             JsonObject unknownMethod = JsonParser.parseString(postJsonRpc(client, base, sessionId, """
                 {"jsonrpc":"2.0","id":20,"method":"nonexistent"}
@@ -341,6 +397,11 @@ class EmbeddedMcpServerTest {
         final EphemeralEventBuffer buffer = new EphemeralEventBuffer(16);
         final List<String> sentMessages = new CopyOnWriteArrayList<>();
         final AtomicReference<LidarRequest> lastLidarRequest = new AtomicReference<>();
+        final AtomicReference<Goal> lastGoal = new AtomicReference<>();
+        final AtomicInteger stopActionCalls = new AtomicInteger();
+        final AtomicReference<BodyStatusSnapshot> currentBodyStatus = new AtomicReference<>(
+            new BodyStatusSnapshot("IDLE", "none", null, 0, 0, null, null, 0L)
+        );
 
         FakeWorldBridge() {
             int[] heights = new int[SpatialCell.HEIGHTMAP_LENGTH];
@@ -437,6 +498,24 @@ class EmbeddedMcpServerTest {
         public CompletableFuture<Void> sendChat(String sanitizedMessage) {
             sentMessages.add(sanitizedMessage);
             return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public ToolResult submitGoal(Goal goal) {
+            lastGoal.set(goal);
+            return ToolResult.success("Goal accepted", "{\"accepted\":true}");
+        }
+
+        @Override
+        public ToolResult stopAction() {
+            stopActionCalls.incrementAndGet();
+            currentBodyStatus.set(new BodyStatusSnapshot("IDLE", "none", null, 0, 0, null, null, 0L));
+            return ToolResult.success("Action stopped", "{\"stopped\":true}");
+        }
+
+        @Override
+        public BodyStatusSnapshot bodyStatus() {
+            return currentBodyStatus.get();
         }
     }
 }
