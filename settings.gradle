@@ -1,0 +1,22 @@
+pluginManagement {
+    repositories {
+        maven {
+            name = 'Fabric'
+            url = 'https://maven.fabricmc.net/'
+        }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+plugins {
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '1.0.0'
+}
+
+rootProject.name = 'mine3d'
+
+include 'mine3d-spatial'
+include 'mine3d-builder'
+include 'mine3d-body'
+include 'mine3d-bridge'
+include 'mine3d-mc-adapter'

@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "mine3d",
+  "version": "${version}",
+  "name": "Mine3D",
+  "description": "Structured 3D spatial memory, builder, body, and bridge mod for Minecraft.",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "dev.mine3d.adapter.Mine3DMod"
+    ],
+    "client": [
+      "dev.mine3d.adapter.Mine3DClientMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "minecraft": "~${minecraft_version}",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}

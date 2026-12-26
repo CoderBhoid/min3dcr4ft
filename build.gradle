@@ -1,0 +1,72 @@
+def pureModules = [
+    'mine3d-spatial',
+    'mine3d-builder',
+    'mine3d-body',
+    'mine3d-bridge'
+] as Set
+
+allprojects {
+    group = property('maven_group')
+    version = property('mod_version')
+}
+
+subprojects {
+    repositories {
+        mavenCentral()
+    }
+
+    if (project.name in pureModules) {
+        apply plugin: 'java-library'
+
+        java {
+            toolchain {
+                languageVersion = JavaLanguageVersion.of(25)
+            }
+        }
+
+        tasks.withType(JavaCompile).configureEach {
+            options.release = 25
+            options.encoding = 'UTF-8'
+            options.compilerArgs.add('-Xlint:deprecation,-processing')
+        }
+
+        tasks.withType(Test).configureEach {
+            useJUnitPlatform()
+        }
+
+        tasks.register('verifyModuleIsolation') {
+            group = 'verification'
+            description = 'Fails if a pure Java module references net.minecraft. or net.fabricmc.'
+            doLast {
+                def forbiddenTokens = ['net.minecraft.', 'net.fabricmc.']
+                def sourceDirs = [file('src/main/java'), file('src/test/java')]
+                def violations = []
+
+                sourceDirs.each { dir ->
+                    if (!dir.exists()) {
+                        return
+                    }
+                    fileTree(dir: dir, include: '**/*.java').each { srcFile ->
+                        srcFile.readLines('UTF-8').eachWithIndex { line, idx ->
+                            forbiddenTokens.each { token ->
+                                if (line.contains(token)) {
+                                    violations << "${srcFile.path}:${idx + 1}: contains '${token}' -> ${line.trim()}"
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!violations.isEmpty()) {
+                    throw new GradleException(
+                        "Module isolation violation in :${project.name}:\n" + violations.join('\n')
+                    )
+                }
+            }
+        }
+
+        tasks.named('check') {
+            dependsOn tasks.named('verifyModuleIsolation')
+        }
+    }
+}

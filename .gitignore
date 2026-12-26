@@ -1,0 +1,34 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+# Java
+*.class
+*.log
+hs_err_pid*
+replay_pid*
+
+# IDEs
+.idea/
+*.iml
+*.iws
+*.ipr
+.project
+.classpath
+.settings/
+.vscode/
+.fleet/
+out/
+
+# Minecraft / Fabric dev runtime
+run/
+.minecraft/
+logs/
+crash-reports/
+
+# OS
+.DS_Store
+Thumbs.db
