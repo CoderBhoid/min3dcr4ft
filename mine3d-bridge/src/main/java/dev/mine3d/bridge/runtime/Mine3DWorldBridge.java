@@ -1,0 +1,27 @@
+package dev.mine3d.bridge.runtime;
+
+import dev.mine3d.spatial.EgoView;
+import dev.mine3d.spatial.EphemeralEventBuffer;
+import dev.mine3d.spatial.SpatialMemoryStore;
+import dev.mine3d.spatial.WorldId;
+
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+
+public interface Mine3DWorldBridge {
+    boolean isWorldReady();
+
+    Optional<WorldId> currentWorldId();
+
+    Optional<EgoView> currentEgoView();
+
+    Optional<PlayerStatusSnapshot> currentStatus();
+
+    SpatialMemoryStore spatialStore();
+
+    EphemeralEventBuffer eventBuffer();
+
+    CompletableFuture<LidarResult> lidarScan(LidarRequest request);
+
+    CompletableFuture<Void> sendChat(String sanitizedMessage);
+}

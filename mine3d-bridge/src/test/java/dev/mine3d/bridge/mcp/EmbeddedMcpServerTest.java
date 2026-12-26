@@ -1,0 +1,442 @@
+package dev.mine3d.bridge.mcp;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import dev.mine3d.bridge.runtime.InventorySlot;
+import dev.mine3d.bridge.runtime.LidarHit;
+import dev.mine3d.bridge.runtime.LidarRequest;
+import dev.mine3d.bridge.runtime.LidarResult;
+import dev.mine3d.bridge.runtime.Mine3DWorldBridge;
+import dev.mine3d.bridge.runtime.PlayerStatusSnapshot;
+import dev.mine3d.bridge.spi.AddonRegistry;
+import dev.mine3d.spatial.BlockPos3i;
+import dev.mine3d.spatial.CellKey;
+import dev.mine3d.spatial.DimensionId;
+import dev.mine3d.spatial.EgoView;
+import dev.mine3d.spatial.EphemeralEventBuffer;
+import dev.mine3d.spatial.ExposedVoxel;
+import dev.mine3d.spatial.Facing;
+import dev.mine3d.spatial.FeatureTag;
+import dev.mine3d.spatial.InnerShell;
+import dev.mine3d.spatial.Landmark;
+import dev.mine3d.spatial.SpatialCell;
+import dev.mine3d.spatial.SpatialMemoryStore;
+import dev.mine3d.spatial.SurfaceColumn;
+import dev.mine3d.spatial.WorldEvent;
+import dev.mine3d.spatial.WorldId;
+import org.junit.jupiter.api.Test;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class EmbeddedMcpServerTest {
+    private static final DimensionId OVERWORLD = new DimensionId("minecraft:overworld");
+
+    @Test
+    void rejectsNonLoopbackHostByDefault() {
+        assertThrows(IllegalArgumentException.class, () -> new McpServerConfig(
+            "0.0.0.0", 0, 30, 256, 128, 64.0, true, false, 2000L, 300L, Set.of()
+        ));
+        assertThrows(IllegalArgumentException.class, () -> new McpServerConfig(
+            "192.168.1.50", 0, 30, 256, 128, 64.0, true, false, 2000L, 300L, Set.of()
+        ));
+        McpServerConfig allowed = new McpServerConfig(
+            "0.0.0.0", 0, 30, 256, 128, 64.0, true, true, 2000L, 300L, Set.of()
+        );
+        assertEquals("0.0.0.0", allowed.host());
+    }
+
+    @Test
+    void servesMcpLifecycleAllEightToolsSseRateLimitAndReleasesPort() throws Exception {
+        FakeWorldBridge bridge = new FakeWorldBridge();
+        AddonRegistry registry = new AddonRegistry();
+        McpServerConfig config = new McpServerConfig(
+            "127.0.0.1", 0, 50, 128, 16, 48.0, true, false, 2000L, 300L, Set.of("say")
+        );
+        CoreMcpTools.register(registry, bridge, config);
+        SseEventHub hub = new SseEventHub(8);
+        AtomicInteger activeCalls = new AtomicInteger();
+        AtomicInteger idleCalls = new AtomicInteger();
+        McpSessionListener listener = new McpSessionListener() {
+            @Override
+            public void onSessionActive() {
+                activeCalls.incrementAndGet();
+            }
+
+            @Override
+            public void onNoActiveSessions() {
+                idleCalls.incrementAndGet();
+            }
+        };
+
+        int firstPort;
+        try (EmbeddedMcpServer server = new EmbeddedMcpServer(config, registry, bridge, hub, listener);
+             HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()) {
+            server.start();
+            assertTrue(server.isRunning());
+            firstPort = server.boundPort();
+            assertTrue(firstPort > 0);
+            URI base = URI.create("http://127.0.0.1:" + firstPort);
+
+            HttpResponse<String> health = client.send(
+                HttpRequest.newBuilder(base.resolve("/health")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, health.statusCode());
+            JsonObject healthJson = JsonParser.parseString(health.body()).getAsJsonObject();
+            assertTrue(healthJson.get("ok").getAsBoolean());
+            assertTrue(healthJson.get("worldReady").getAsBoolean());
+            assertEquals(firstPort, healthJson.get("port").getAsInt());
+
+            HttpResponse<String> init = postJsonRpc(client, base, null, """
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}
+                """);
+            assertEquals(200, init.statusCode());
+            String sessionId = init.headers().firstValue("Mcp-Session-Id").orElseThrow();
+            assertFalse(sessionId.isBlank());
+            assertEquals(1, activeCalls.get());
+            assertEquals(1, server.activeSessionCount());
+            JsonObject initResult = JsonParser.parseString(init.body()).getAsJsonObject().getAsJsonObject("result");
+            assertEquals("2025-03-26", initResult.get("protocolVersion").getAsString());
+            assertEquals("mine3d", initResult.getAsJsonObject("serverInfo").get("name").getAsString());
+
+            HttpResponse<String> initialized = postJsonRpc(client, base, sessionId, """
+                {"jsonrpc":"2.0","method":"notifications/initialized"}
+                """);
+            assertEquals(202, initialized.statusCode());
+
+            HttpResponse<String> ping = postJsonRpc(client, base, sessionId, """
+                {"jsonrpc":"2.0","id":2,"method":"ping"}
+                """);
+            assertEquals(200, ping.statusCode());
+            assertTrue(JsonParser.parseString(ping.body()).getAsJsonObject().getAsJsonObject("result").isEmpty());
+
+            HttpResponse<String> listResp = postJsonRpc(client, base, sessionId, """
+                {"jsonrpc":"2.0","id":3,"method":"tools/list"}
+                """);
+            assertEquals(200, listResp.statusCode());
+            JsonArray tools = JsonParser.parseString(listResp.body()).getAsJsonObject()
+                .getAsJsonObject("result").getAsJsonArray("tools");
+            Set<String> toolNames = new java.util.HashSet<>();
+            for (JsonElement el : tools) {
+                JsonObject obj = el.getAsJsonObject();
+                toolNames.add(obj.get("name").getAsString());
+                assertTrue(obj.get("inputSchema").isJsonObject());
+            }
+            assertEquals(Set.of(
+                "get_ego_view",
+                "query_spatial_map",
+                "poll_ephemeral_events",
+                "lidar_scan",
+                "find_flat_site",
+                "tag_landmark",
+                "get_inventory_and_status",
+                "send_chat"
+            ), toolNames);
+
+            JsonObject ego = callToolOk(client, base, sessionId, 10, "get_ego_view", "{}");
+            assertEquals(64, ego.getAsJsonObject("agentPos").get("y").getAsInt());
+            assertEquals("EAST", ego.get("facing").getAsString());
+            assertEquals(1, ego.getAsJsonArray("inner").size());
+
+            JsonObject tagged = callToolOk(client, base, sessionId, 11, "tag_landmark",
+                "{\"name\":\"camp\",\"pos\":{\"x\":2,\"y\":64,\"z\":3},\"notes\":\"spawn camp\"}");
+            assertEquals("camp", tagged.get("name").getAsString());
+            assertTrue(bridge.spatialStore().getLandmark("camp").isPresent());
+
+            JsonObject mapQuery = callToolOk(client, base, sessionId, 12, "query_spatial_map",
+                "{\"landmark\":\"camp\",\"radius\":24,\"filter\":\"flat_clearing\"}");
+            assertEquals(1, mapQuery.get("count").getAsInt());
+
+            bridge.eventBuffer().push(new WorldEvent.AudioPing("minecraft:entity.zombie.ambient", "left", 6.5, 100L));
+            JsonObject eventsPeek = callToolOk(client, base, sessionId, 13, "poll_ephemeral_events",
+                "{\"drain\":false,\"limit\":10}");
+            assertEquals(1, eventsPeek.getAsJsonArray("events").size());
+            JsonObject eventsDrain = callToolOk(client, base, sessionId, 14, "poll_ephemeral_events",
+                "{\"drain\":true,\"limit\":10}");
+            assertEquals(1, eventsDrain.getAsJsonArray("events").size());
+            assertEquals(0, bridge.eventBuffer().size());
+
+            JsonObject lidar = callToolOk(client, base, sessionId, 15, "lidar_scan",
+                "{\"horizontalCount\":4,\"pitch\":5.0,\"max_dist\":32}");
+            assertEquals(4, lidar.getAsJsonArray("hits").size());
+            assertEquals(4, bridge.lastLidarRequest.get().rays().size());
+            assertEquals(32.0, bridge.lastLidarRequest.get().maxDistance());
+
+            JsonObject flat = callToolOk(client, base, sessionId, 16, "find_flat_site",
+                "{\"width\":4,\"depth\":4,\"max_slope\":1}");
+            assertTrue(flat.get("found").getAsBoolean());
+            assertEquals(64, flat.getAsJsonObject("pos").get("y").getAsInt());
+
+            JsonObject status = callToolOk(client, base, sessionId, 17, "get_inventory_and_status", "{}");
+            assertEquals(18.0, status.get("health").getAsDouble());
+            assertEquals(1, status.getAsJsonArray("inventory").size());
+            assertEquals("minecraft:oak_planks", status.getAsJsonArray("inventory").get(0).getAsJsonObject().get("itemId").getAsString());
+
+            JsonObject chat = callToolOk(client, base, sessionId, 18, "send_chat",
+                "{\"message\":\"hello mine3d\"}");
+            assertTrue(chat.get("sent").getAsBoolean());
+            assertEquals(List.of("hello mine3d"), bridge.sentMessages);
+
+            JsonObject blockedChat = callToolRaw(client, base, sessionId, 19, "send_chat",
+                "{\"message\":\"/op hacker\"}");
+            assertTrue(blockedChat.get("isError").getAsBoolean());
+
+            JsonObject unknownMethod = JsonParser.parseString(postJsonRpc(client, base, sessionId, """
+                {"jsonrpc":"2.0","id":20,"method":"nonexistent"}
+                """).body()).getAsJsonObject();
+            assertEquals(-32601, unknownMethod.getAsJsonObject("error").get("code").getAsInt());
+
+            JsonObject malformed = JsonParser.parseString(postJsonRpc(client, base, sessionId, "{bad").body()).getAsJsonObject();
+            assertEquals(-32700, malformed.getAsJsonObject("error").get("code").getAsInt());
+
+            bridge.worldReady.set(false);
+            JsonObject notReady = callToolRaw(client, base, sessionId, 21, "get_ego_view", "{}");
+            assertTrue(notReady.get("isError").getAsBoolean());
+            assertTrue(notReady.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("WORLD_NOT_READY"));
+            bridge.worldReady.set(true);
+
+            HttpResponse<InputStream> sseResp = client.send(
+                HttpRequest.newBuilder(base.resolve("/mcp/sse")).GET().header("Accept", "text/event-stream").build(),
+                HttpResponse.BodyHandlers.ofInputStream()
+            );
+            assertEquals(200, sseResp.statusCode());
+            assertTrue(sseResp.headers().firstValue("Content-Type").orElse("").contains("text/event-stream"));
+            try (InputStream sseIn = sseResp.body();
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(sseIn, StandardCharsets.UTF_8))) {
+                List<String> readyFrame = readSseFrame(reader);
+                assertTrue(readyFrame.stream().anyMatch(line -> line.equals("event: ready")));
+
+                CompletableFuture<List<String>> nextFrame = CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return readSseFrame(reader);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+                hub.publish(new WorldEvent.AudioPing("minecraft:block.chest.open", "front-right", 4.2, 123L));
+                List<String> eventFrame = nextFrame.get(3, TimeUnit.SECONDS);
+                assertTrue(eventFrame.stream().anyMatch(line -> line.equals("event: world_event")));
+                String dataLine = eventFrame.stream().filter(line -> line.startsWith("data: ")).findFirst().orElseThrow();
+                assertTrue(dataLine.contains("minecraft:block.chest.open"));
+                assertTrue(dataLine.contains("front-right"));
+            }
+
+            HttpResponse<String> deleted = client.send(
+                HttpRequest.newBuilder(base.resolve("/mcp"))
+                    .DELETE()
+                    .header("Mcp-Session-Id", sessionId)
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            );
+            assertTrue(deleted.statusCode() == 200 || deleted.statusCode() == 204);
+            assertEquals(0, server.activeSessionCount());
+            assertEquals(1, idleCalls.get());
+        }
+
+        McpServerConfig rebindConfig = new McpServerConfig(
+            "127.0.0.1", firstPort, 2, 128, 16, 48.0, true, false, 2000L, 300L, Set.of()
+        );
+        try (EmbeddedMcpServer rebound = new EmbeddedMcpServer(rebindConfig, registry, bridge, new SseEventHub(4));
+             HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()) {
+            rebound.start();
+            assertEquals(firstPort, rebound.boundPort());
+            URI base = URI.create("http://127.0.0.1:" + firstPort);
+
+            assertEquals(200, postJsonRpc(client, base, null, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}").statusCode());
+            assertEquals(200, postJsonRpc(client, base, null, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}").statusCode());
+            HttpResponse<String> limited = postJsonRpc(client, base, null, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}");
+            assertEquals(429, limited.statusCode());
+            assertEquals(-32029, JsonParser.parseString(limited.body()).getAsJsonObject()
+                .getAsJsonObject("error").get("code").getAsInt());
+        }
+    }
+
+    private static List<String> readSseFrame(BufferedReader reader) throws Exception {
+        List<String> lines = new ArrayList<>();
+        String line;
+        while ((line = reader.readLine()) != null) {
+            if (line.isEmpty()) {
+                if (!lines.isEmpty()) {
+                    return lines;
+                }
+                continue;
+            }
+            lines.add(line);
+        }
+        return lines;
+    }
+
+    private static HttpResponse<String> postJsonRpc(HttpClient client, URI base, String sessionId, String body) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(base.resolve("/mcp"))
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(body));
+        if (sessionId != null) {
+            builder.header("Mcp-Session-Id", sessionId);
+        }
+        return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static JsonObject callToolRaw(
+        HttpClient client,
+        URI base,
+        String sessionId,
+        int id,
+        String name,
+        String argsJson
+    ) throws Exception {
+        String payload = "{\"jsonrpc\":\"2.0\",\"id\":" + id
+            + ",\"method\":\"tools/call\",\"params\":{\"name\":\"" + name
+            + "\",\"arguments\":" + argsJson + "}}";
+        HttpResponse<String> resp = postJsonRpc(client, base, sessionId, payload);
+        assertEquals(200, resp.statusCode());
+        JsonObject root = JsonParser.parseString(resp.body()).getAsJsonObject();
+        assertNotNull(root.getAsJsonObject("result"));
+        return root.getAsJsonObject("result");
+    }
+
+    private static JsonObject callToolOk(
+        HttpClient client,
+        URI base,
+        String sessionId,
+        int id,
+        String name,
+        String argsJson
+    ) throws Exception {
+        JsonObject result = callToolRaw(client, base, sessionId, id, name, argsJson);
+        assertFalse(result.get("isError").getAsBoolean(), () -> "Tool " + name + " failed: " + result);
+        return result.getAsJsonObject("structuredContent");
+    }
+
+    private static final class FakeWorldBridge implements Mine3DWorldBridge {
+        final AtomicBoolean worldReady = new AtomicBoolean(true);
+        final SpatialMemoryStore store = new SpatialMemoryStore();
+        final EphemeralEventBuffer buffer = new EphemeralEventBuffer(16);
+        final List<String> sentMessages = new CopyOnWriteArrayList<>();
+        final AtomicReference<LidarRequest> lastLidarRequest = new AtomicReference<>();
+
+        FakeWorldBridge() {
+            int[] heights = new int[SpatialCell.HEIGHTMAP_LENGTH];
+            Arrays.fill(heights, 64);
+            CellKey key = new CellKey(OVERWORLD, 0, 4, 0);
+            store.observe(new SpatialCell(
+                key,
+                heights,
+                List.of(new SurfaceColumn(4, 4, List.of(new ExposedVoxel(64, "minecraft:grass_block", true, false, false)))),
+                Set.of(new FeatureTag("flat_clearing")),
+                Map.of(),
+                Map.of(),
+                Map.of(),
+                10L,
+                "player"
+            ));
+        }
+
+        @Override
+        public boolean isWorldReady() {
+            return worldReady.get();
+        }
+
+        @Override
+        public Optional<WorldId> currentWorldId() {
+            return worldReady.get() ? Optional.of(new WorldId("local:test-world")) : Optional.empty();
+        }
+
+        @Override
+        public Optional<EgoView> currentEgoView() {
+            if (!worldReady.get()) {
+                return Optional.empty();
+            }
+            InnerShell inner = new InnerShell(List.of(
+                new InnerShell.InnerCell(new BlockPos3i(2, 64, 3), "minecraft:grass_block", true, true, 0, 4, false, null, null)
+            ));
+            return Optional.of(store.buildEgoView(new BlockPos3i(2, 64, 3), Facing.EAST, OVERWORLD, inner, List.of(), 100L));
+        }
+
+        @Override
+        public Optional<PlayerStatusSnapshot> currentStatus() {
+            if (!worldReady.get()) {
+                return Optional.empty();
+            }
+            return Optional.of(new PlayerStatusSnapshot(
+                OVERWORLD,
+                new BlockPos3i(2, 64, 3),
+                -90f,
+                0f,
+                Facing.EAST,
+                18.0,
+                20.0,
+                19,
+                5.0f,
+                300,
+                300,
+                false,
+                "survival",
+                0,
+                List.of(new InventorySlot(0, "minecraft:oak_planks", 16)),
+                100L,
+                "local:test-world"
+            ));
+        }
+
+        @Override
+        public SpatialMemoryStore spatialStore() {
+            return store;
+        }
+
+        @Override
+        public EphemeralEventBuffer eventBuffer() {
+            return buffer;
+        }
+
+        @Override
+        public CompletableFuture<LidarResult> lidarScan(LidarRequest request) {
+            lastLidarRequest.set(request);
+            List<LidarHit> hits = request.rays().stream()
+                .map(ray -> new LidarHit(
+                    ray.relYawDegrees(),
+                    ray.relPitchDegrees(),
+                    true,
+                    12.5,
+                    "minecraft:stone",
+                    new BlockPos3i(14, 65, 3),
+                    "west"
+                ))
+                .toList();
+            return CompletableFuture.completedFuture(new LidarResult(new BlockPos3i(2, 64, 3), -90f, 0f, hits, 100L));
+        }
+
+        @Override
+        public CompletableFuture<Void> sendChat(String sanitizedMessage) {
+            sentMessages.add(sanitizedMessage);
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+}
