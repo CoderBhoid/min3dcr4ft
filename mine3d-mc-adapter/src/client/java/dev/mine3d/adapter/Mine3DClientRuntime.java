@@ -1,20 +1,38 @@
 package dev.mine3d.adapter;
 
+import com.google.gson.JsonObject;
 import com.mojang.authlib.GameProfile;
+import dev.mine3d.body.AudioThreat;
+import dev.mine3d.body.AutonomousBodyController;
+import dev.mine3d.body.BodyInterrupt;
+import dev.mine3d.body.BodySnapshot;
+import dev.mine3d.body.BodyState;
+import dev.mine3d.body.BodyStatusInfo;
+import dev.mine3d.body.BodyTickContext;
+import dev.mine3d.body.BodyTickResult;
+import dev.mine3d.body.Goal;
+import dev.mine3d.body.HazardProbe;
 import dev.mine3d.bridge.mcp.CoreMcpTools;
 import dev.mine3d.bridge.mcp.EmbeddedMcpServer;
 import dev.mine3d.bridge.mcp.McpServerConfig;
 import dev.mine3d.bridge.mcp.McpSessionListener;
 import dev.mine3d.bridge.mcp.SseEventHub;
+import dev.mine3d.bridge.runtime.BodyStatusSnapshot;
 import dev.mine3d.bridge.runtime.LidarRequest;
 import dev.mine3d.bridge.runtime.LidarResult;
 import dev.mine3d.bridge.runtime.Mine3DWorldBridge;
 import dev.mine3d.bridge.runtime.PlayerStatusSnapshot;
 import dev.mine3d.bridge.runtime.SessionFocusController;
 import dev.mine3d.bridge.spi.AddonRegistry;
+import dev.mine3d.bridge.spi.ToolResult;
+import dev.mine3d.spatial.BlockPos3i;
+import dev.mine3d.spatial.DimensionId;
 import dev.mine3d.spatial.EgoView;
 import dev.mine3d.spatial.EphemeralEventBuffer;
+import dev.mine3d.spatial.Facing;
+import dev.mine3d.spatial.HazardKind;
 import dev.mine3d.spatial.InteractableKind;
+import dev.mine3d.spatial.RelativeVec3;
 import dev.mine3d.spatial.SpatialMemoryCodec;
 import dev.mine3d.spatial.SpatialMemoryStore;
 import dev.mine3d.spatial.SpatialWorldSnapshot;
@@ -27,11 +45,24 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.server.IntegratedServer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.Enchantments;
+import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.HitResult;
@@ -40,11 +71,20 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -55,17 +95,36 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private static final int MAX_COMMANDS_PER_TICK = 16;
     private static final int SESSION_SWEEP_INTERVAL_TICKS = 100;
     private static final long DISCONNECT_DRAIN_TIMEOUT_MS = 2_000L;
+    private static final int AUDIO_THREAT_TTL_TICKS = 60;
+    private static final int MAX_AUDIO_THREATS = 64;
+    private static final int MAX_DROP_DEPTH = 8;
+    private static final int TARGET_FIND_RADIUS = 16;
+    private static final int MAX_TARGET_BLOCKS = 64;
+    private static final double MAX_LOOK_STEP_DEGREES = 20.0;
 
     private final SpatialMemoryStore spatialStore = new SpatialMemoryStore();
     private final EphemeralEventBuffer eventBuffer = new EphemeralEventBuffer(EVENT_BUFFER_CAPACITY);
     private final SseEventHub sseHub = new SseEventHub(SSE_QUEUE_CAPACITY);
     private final AddonRegistry addonRegistry = new AddonRegistry();
     private final ClientCommandQueue commandQueue = new ClientCommandQueue();
+    private final AutonomousBodyController bodyController = new AutonomousBodyController();
+    private final ClientInputActuator actuator = new ClientInputActuator();
+    private final BlockClassifier bodyClassifier = new BlockClassifier();
+    private final BlockPos.MutableBlockPos probePos = new BlockPos.MutableBlockPos();
+    private final ArrayDeque<AudioThreat> recentAudioThreats = new ArrayDeque<>();
     private final AtomicBoolean worldReady = new AtomicBoolean(false);
     private final AtomicBoolean soundListenerRegistered = new AtomicBoolean(false);
     private final AtomicReference<WorldId> currentWorldId = new AtomicReference<>();
-    private final Mine3DSoundListener soundListener = new Mine3DSoundListener(worldReady, eventBuffer, sseHub);
+    private final Mine3DSoundListener soundListener = new Mine3DSoundListener(
+        worldReady,
+        eventBuffer,
+        sseHub,
+        this::recordAudioPing
+    );
 
+    private volatile BodyStatusSnapshot latestBodyStatus = BodyStatusSnapshot.idle();
+    private Goal activeGoal;
+    private float lastHealth = -1.0f;
     private Mine3DConfig config;
     private SpatialMemoryCodec codec;
     private SessionFocusController focusController;
@@ -174,6 +233,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
 
         containerTracker.reset();
         capturePipeline.resetForWorld();
+        resetBodyState(mc);
         commandQueue.setAccepting(true);
         if (soundListenerRegistered.compareAndSet(false, true)) {
             mc.getSoundManager().addListener(soundListener);
@@ -183,6 +243,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
 
     private void handleDisconnect(Minecraft mc) {
         worldReady.set(false);
+        resetBodyState(mc);
         commandQueue.failAllPending("Disconnected from world");
         if (focusController != null) {
             focusController.onAllSessionsEndedOrDisconnect();
@@ -233,6 +294,136 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         WorldId worldId = currentWorldId.get();
         capturePipeline.tick(mc, gameTime, worldId != null ? worldId.value() : "unknown");
         containerTracker.tick(mc, gameTime);
+        tickBodyController(mc, gameTime);
+    }
+
+    private void tickBodyController(Minecraft mc, long gameTime) {
+        LocalPlayer player = mc.player;
+        ClientLevel level = mc.level;
+        if (player == null || level == null) {
+            return;
+        }
+        float currentHealth = player.getHealth();
+        double recentDamageTaken = lastHealth >= 0.0f ? Math.max(0.0, lastHealth - currentHealth) : 0.0;
+        lastHealth = currentHealth;
+
+        BlockPos3i playerPos = BlockClassifier.toBlockPos3i(player.blockPosition());
+        Facing facing = BlockClassifier.facingFromDirection(player.getDirection());
+        BodyStatusInfo preStatus = bodyController.status();
+        BlockPos3i proposedNextStep = computeProposedNextStep(playerPos, facing, preStatus.currentWaypoint());
+        int proposedDropDepth = computeProposedDropDepth(level, proposedNextStep);
+        List<HazardProbe> localHazards = scanLocalHazards(level, playerPos, proposedNextStep);
+
+        Inventory inventory = player.getInventory();
+        Integer foodHotbarSlot = null;
+        boolean hasWaterBucket = false;
+        Map<String, Integer> inventoryCounts = new HashMap<>();
+        Set<String> gatherKeys = activeGoal instanceof Goal.GatherMaterials gather
+            ? gather.itemCounts().keySet()
+            : Set.of();
+
+        int invSize = inventory.getContainerSize();
+        for (int i = 0; i < invSize; i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (stack.isEmpty()) {
+                continue;
+            }
+            if (i < 9 && foodHotbarSlot == null && stack.has(DataComponents.FOOD)) {
+                foodHotbarSlot = i;
+            }
+            if (!hasWaterBucket && stack.getItem() == Items.WATER_BUCKET) {
+                hasWaterBucket = true;
+            }
+            String itemId = bodyClassifier.itemId(stack.getItem());
+            inventoryCounts.merge(itemId, stack.getCount(), Integer::sum);
+            for (String gatherKey : gatherKeys) {
+                if (!gatherKey.equals(itemId) && BlockTargetFinder.matchesItemPattern(stack, gatherKey, bodyClassifier)) {
+                    inventoryCounts.merge(gatherKey, stack.getCount(), Integer::sum);
+                }
+            }
+        }
+
+        boolean hasShield = player.getMainHandItem().getItem() == Items.SHIELD
+            || player.getOffhandItem().getItem() == Items.SHIELD;
+        boolean hasFeatherFalling = hasFeatherFallingBoots(player);
+
+        BodySnapshot bodySnapshot = new BodySnapshot(
+            playerPos,
+            facing,
+            currentHealth,
+            player.getMaxHealth(),
+            player.getFoodData().getFoodLevel(),
+            player.getAirSupply(),
+            player.getMaxAirSupply(),
+            player.isUnderWater(),
+            hasWaterBucket,
+            hasFeatherFalling,
+            foodHotbarSlot != null,
+            hasShield,
+            recentDamageTaken,
+            proposedNextStep,
+            proposedDropDepth,
+            localHazards,
+            gameTime
+        );
+
+        Map<String, BlockPos3i> visibleEntityPositions = new HashMap<>();
+        for (Entity entity : level.entitiesForRendering()) {
+            if (entity == null || entity == player || !entity.isAlive()) {
+                continue;
+            }
+            visibleEntityPositions.put(entity.getStringUUID(), BlockClassifier.toBlockPos3i(entity.blockPosition()));
+        }
+
+        List<BlockPos3i> nearbyTargetBlocks = List.of();
+        if (activeGoal instanceof Goal.GatherMaterials gather
+            && preStatus.state() != BodyState.IDLE
+            && preStatus.state() != BodyState.COMPLETED
+            && preStatus.state() != BodyState.INTERRUPTED) {
+            DimensionId dimension = new DimensionId(level.dimension().identifier().toString());
+            nearbyTargetBlocks = BlockTargetFinder.findTargets(
+                level,
+                spatialStore,
+                dimension,
+                playerPos,
+                gather.itemCounts().keySet(),
+                TARGET_FIND_RADIUS,
+                MAX_TARGET_BLOCKS,
+                bodyClassifier
+            );
+        }
+
+        BodyTickContext ctx = new BodyTickContext(
+            player.getX(),
+            player.getY(),
+            player.getZ(),
+            player.getYRot(),
+            player.getXRot(),
+            player.onGround(),
+            player.isInWater(),
+            foodHotbarSlot,
+            visibleEntityPositions,
+            inventoryCounts,
+            nearbyTargetBlocks,
+            MAX_LOOK_STEP_DEGREES
+        );
+
+        List<AudioThreat> activeThreats = collectActiveAudioThreats(gameTime);
+        BodyTickResult result = bodyController.tick(bodySnapshot, activeThreats, new AdapterWalkabilityGrid(level), ctx);
+        actuator.apply(mc, result.intent());
+        latestBodyStatus = toSnapshot(result.status());
+
+        for (BodyInterrupt interrupt : result.interrupts()) {
+            BlockPos3i pos = interrupt.pos() != null ? interrupt.pos() : playerPos;
+            WorldEvent.ReflexInterrupt event = new WorldEvent.ReflexInterrupt(
+                interrupt.reason(),
+                pos,
+                interrupt.suggestedDetour(),
+                interrupt.tick()
+            );
+            eventBuffer.push(event);
+            sseHub.publish(event);
+        }
     }
 
     private void handleChatEvent(GameProfile senderProfile, Component message) {
@@ -323,6 +514,303 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
             }
             return null;
         });
+    }
+
+    @Override
+    public ToolResult submitGoal(Goal goal) {
+        Objects.requireNonNull(goal, "goal");
+        if (goal instanceof Goal.BuildBlueprint) {
+            return ToolResult.failure("BuildBlueprint goals are not supported in M3", "UNSUPPORTED_IN_M3");
+        }
+        boolean idleGuard = goal instanceof Goal.IdleGuard;
+        if (!idleGuard && !worldReady.get()) {
+            return ToolResult.failure("World is not ready", "WORLD_NOT_READY");
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.isSameThread()) {
+            if (!idleGuard && (!worldReady.get() || mc.level == null)) {
+                return ToolResult.failure("World is not ready", "WORLD_NOT_READY");
+            }
+            BodyStatusSnapshot snapshot = applyGoalOnClientThread(mc, goal, idleGuard);
+            return ToolResult.success("Goal accepted", bodyStatusJson(snapshot).toString());
+        }
+        CompletableFuture<BodyStatusSnapshot> future;
+        if (!worldReady.get()) {
+            CompletableFuture<BodyStatusSnapshot> direct = new CompletableFuture<>();
+            mc.execute(() -> {
+                try {
+                    direct.complete(applyGoalOnClientThread(mc, goal, true));
+                } catch (Throwable t) {
+                    direct.completeExceptionally(t);
+                }
+            });
+            future = direct;
+        } else {
+            future = commandQueue.submit(() -> {
+                Minecraft client = Minecraft.getInstance();
+                if (!idleGuard && (!worldReady.get() || client.level == null)) {
+                    throw new IllegalStateException("Disconnected from world");
+                }
+                return applyGoalOnClientThread(client, goal, idleGuard);
+            });
+        }
+        long timeoutMs = config != null ? config.commandTimeoutMs() : DISCONNECT_DRAIN_TIMEOUT_MS;
+        try {
+            BodyStatusSnapshot snapshot = future.get(timeoutMs, TimeUnit.MILLISECONDS);
+            return ToolResult.success("Goal accepted", bodyStatusJson(snapshot).toString());
+        } catch (TimeoutException e) {
+            return ToolResult.failure("Goal submission timed out", "TIMEOUT");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ToolResult.failure("Goal submission interrupted", "INTERRUPTED");
+        } catch (ExecutionException e) {
+            return ToolResult.failure("Goal submission failed: " + e.getCause().getMessage(), "GOAL_FAILED");
+        }
+    }
+
+    @Override
+    public ToolResult stopAction() {
+        Minecraft mc = Minecraft.getInstance();
+        Runnable stopTask = () -> {
+            activeGoal = null;
+            bodyController.stop();
+            actuator.releaseAll(mc);
+            latestBodyStatus = BodyStatusSnapshot.idle();
+        };
+        if (mc.isSameThread()) {
+            stopTask.run();
+        } else {
+            CompletableFuture<Void> future = new CompletableFuture<>();
+            mc.execute(() -> {
+                try {
+                    stopTask.run();
+                    future.complete(null);
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
+                }
+            });
+            long timeoutMs = config != null ? config.commandTimeoutMs() : DISCONNECT_DRAIN_TIMEOUT_MS;
+            try {
+                future.get(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                latestBodyStatus = BodyStatusSnapshot.idle();
+                return ToolResult.failure("Stop action timed out", "TIMEOUT");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return ToolResult.failure("Stop action interrupted", "INTERRUPTED");
+            } catch (ExecutionException e) {
+                return ToolResult.failure("Stop action failed: " + e.getCause().getMessage(), "STOP_FAILED");
+            }
+        }
+        JsonObject payload = bodyStatusJson(latestBodyStatus);
+        payload.addProperty("stopped", true);
+        return ToolResult.success("Action stopped", payload.toString());
+    }
+
+    @Override
+    public BodyStatusSnapshot bodyStatus() {
+        return latestBodyStatus;
+    }
+
+    private BodyStatusSnapshot applyGoalOnClientThread(Minecraft mc, Goal goal, boolean idleGuard) {
+        long gameTime = mc.level != null ? mc.level.getGameTime() : 0L;
+        activeGoal = goal;
+        bodyController.setGoal(goal, gameTime);
+        if (idleGuard) {
+            actuator.releaseAll(mc);
+        }
+        BodyStatusSnapshot snapshot = toSnapshot(bodyController.status());
+        latestBodyStatus = snapshot;
+        return snapshot;
+    }
+
+    private void resetBodyState(Minecraft mc) {
+        activeGoal = null;
+        bodyController.stop();
+        actuator.releaseAll(mc);
+        latestBodyStatus = BodyStatusSnapshot.idle();
+        lastHealth = -1.0f;
+        synchronized (recentAudioThreats) {
+            recentAudioThreats.clear();
+        }
+    }
+
+    private void recordAudioPing(WorldEvent.AudioPing ping) {
+        RelativeVec3 dir = directionToRelativeVec(ping.relativeDirection());
+        AudioThreat threat = new AudioThreat(ping.soundId(), dir, ping.distance(), ping.tick());
+        synchronized (recentAudioThreats) {
+            while (recentAudioThreats.size() >= MAX_AUDIO_THREATS) {
+                recentAudioThreats.pollFirst();
+            }
+            recentAudioThreats.addLast(threat);
+        }
+    }
+
+    private List<AudioThreat> collectActiveAudioThreats(long gameTime) {
+        synchronized (recentAudioThreats) {
+            recentAudioThreats.removeIf(t -> gameTime - t.tick() > AUDIO_THREAT_TTL_TICKS || t.tick() > gameTime);
+            return recentAudioThreats.isEmpty() ? List.of() : new ArrayList<>(recentAudioThreats);
+        }
+    }
+
+    private static BlockPos3i computeProposedNextStep(BlockPos3i playerPos, Facing facing, BlockPos3i waypoint) {
+        if (waypoint != null) {
+            int dx = waypoint.x() - playerPos.x();
+            int dz = waypoint.z() - playerPos.z();
+            if (dx != 0 || dz != 0) {
+                if (Math.abs(dx) >= Math.abs(dz)) {
+                    return playerPos.add(Integer.signum(dx), 0, 0);
+                }
+                return playerPos.add(0, 0, Integer.signum(dz));
+            }
+        }
+        return facing.toAbsolute(playerPos, new RelativeVec3(1, 0, 0));
+    }
+
+    private int computeProposedDropDepth(ClientLevel level, BlockPos3i stepPos) {
+        int x = stepPos.x();
+        int z = stepPos.z();
+        if (!level.hasChunk(x >> 4, z >> 4)) {
+            return MAX_DROP_DEPTH;
+        }
+        if (!level.isOutsideBuildHeight(stepPos.y())) {
+            probePos.set(x, stepPos.y(), z);
+            if (BlockClassifier.isSolid(level.getBlockState(probePos), level, probePos)) {
+                return 0;
+            }
+        }
+        int depth = 0;
+        for (int i = 1; i <= MAX_DROP_DEPTH; i++) {
+            int y = stepPos.y() - i;
+            if (level.isOutsideBuildHeight(y)) {
+                return MAX_DROP_DEPTH;
+            }
+            probePos.set(x, y, z);
+            BlockState state = level.getBlockState(probePos);
+            if (BlockClassifier.isSolid(state, level, probePos) || !state.getFluidState().isEmpty()) {
+                return depth;
+            }
+            depth++;
+        }
+        return depth;
+    }
+
+    private List<HazardProbe> scanLocalHazards(ClientLevel level, BlockPos3i playerPos, BlockPos3i proposedNextStep) {
+        List<HazardProbe> probes = new ArrayList<>();
+        Set<BlockPos3i> visited = new HashSet<>();
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    checkHazardCell(level, playerPos.x() + dx, playerPos.y() + dy, playerPos.z() + dz, visited, probes);
+                }
+            }
+        }
+        for (int i = -1; i <= MAX_DROP_DEPTH; i++) {
+            checkHazardCell(level, proposedNextStep.x(), proposedNextStep.y() - i, proposedNextStep.z(), visited, probes);
+        }
+        return probes;
+    }
+
+    private void checkHazardCell(
+        ClientLevel level,
+        int x,
+        int y,
+        int z,
+        Set<BlockPos3i> visited,
+        List<HazardProbe> probes
+    ) {
+        if (level.isOutsideBuildHeight(y) || !level.hasChunk(x >> 4, z >> 4)) {
+            return;
+        }
+        BlockPos3i pos = new BlockPos3i(x, y, z);
+        if (!visited.add(pos)) {
+            return;
+        }
+        probePos.set(x, y, z);
+        BlockState state = level.getBlockState(probePos);
+        HazardKind kind = BlockClassifier.hazardKind(state, state.getFluidState());
+        if (kind != null) {
+            probes.add(new HazardProbe(pos, kind));
+        }
+    }
+
+    private static boolean hasFeatherFallingBoots(LocalPlayer player) {
+        ItemStack boots = player.getItemBySlot(EquipmentSlot.FEET);
+        if (boots.isEmpty()) {
+            return false;
+        }
+        ItemEnchantments enchantments = boots.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY);
+        for (Holder<Enchantment> holder : enchantments.keySet()) {
+            if (holder.is(Enchantments.FEATHER_FALLING) && enchantments.getLevel(holder) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static RelativeVec3 directionToRelativeVec(String direction) {
+        if (direction == null || direction.isBlank()) {
+            return new RelativeVec3(0, 0, 0);
+        }
+        int up = 0;
+        String base = direction;
+        if (base.endsWith("-above")) {
+            up = 1;
+            base = base.substring(0, base.length() - "-above".length());
+        } else if (base.endsWith("-below")) {
+            up = -1;
+            base = base.substring(0, base.length() - "-below".length());
+        }
+        return switch (base) {
+            case "front" -> new RelativeVec3(1, 0, up);
+            case "front-right" -> new RelativeVec3(1, 1, up);
+            case "right" -> new RelativeVec3(0, 1, up);
+            case "back-right" -> new RelativeVec3(-1, 1, up);
+            case "back" -> new RelativeVec3(-1, 0, up);
+            case "back-left" -> new RelativeVec3(-1, -1, up);
+            case "left" -> new RelativeVec3(0, -1, up);
+            case "front-left" -> new RelativeVec3(1, -1, up);
+            case "above" -> new RelativeVec3(0, 0, 1);
+            case "below" -> new RelativeVec3(0, 0, -1);
+            default -> new RelativeVec3(0, 0, up);
+        };
+    }
+
+    private static BodyStatusSnapshot toSnapshot(BodyStatusInfo info) {
+        String goalSummary = info.goalSummary() != null ? info.goalSummary() : "none";
+        return new BodyStatusSnapshot(
+            info.state().name(),
+            goalSummary,
+            info.currentWaypoint(),
+            info.remainingWaypoints(),
+            info.stuckRetries(),
+            info.activeReflex(),
+            info.lastInterruptReason(),
+            info.goalElapsedTicks()
+        );
+    }
+
+    private static JsonObject bodyStatusJson(BodyStatusSnapshot status) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("state", status.state());
+        obj.addProperty("goalSummary", status.goalSummary());
+        if (status.currentWaypoint() != null) {
+            JsonObject wp = new JsonObject();
+            wp.addProperty("x", status.currentWaypoint().x());
+            wp.addProperty("y", status.currentWaypoint().y());
+            wp.addProperty("z", status.currentWaypoint().z());
+            obj.add("currentWaypoint", wp);
+        }
+        obj.addProperty("remainingWaypoints", status.remainingWaypoints());
+        obj.addProperty("stuckRetries", status.stuckRetries());
+        if (status.activeReflex() != null) {
+            obj.addProperty("activeReflex", status.activeReflex());
+        }
+        if (status.lastInterruptReason() != null) {
+            obj.addProperty("lastInterruptReason", status.lastInterruptReason());
+        }
+        obj.addProperty("goalElapsedTicks", status.goalElapsedTicks());
+        return obj;
     }
 
     private static WorldId deriveWorldId(Minecraft mc) {

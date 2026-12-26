@@ -14,20 +14,32 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 public final class Mine3DSoundListener implements SoundEventListener {
     private final AtomicBoolean worldReady;
     private final EphemeralEventBuffer eventBuffer;
     private final SseEventHub sseHub;
+    private final Consumer<WorldEvent.AudioPing> pingListener;
 
     public Mine3DSoundListener(
         AtomicBoolean worldReady,
         EphemeralEventBuffer eventBuffer,
         SseEventHub sseHub
     ) {
+        this(worldReady, eventBuffer, sseHub, null);
+    }
+
+    public Mine3DSoundListener(
+        AtomicBoolean worldReady,
+        EphemeralEventBuffer eventBuffer,
+        SseEventHub sseHub,
+        Consumer<WorldEvent.AudioPing> pingListener
+    ) {
         this.worldReady = Objects.requireNonNull(worldReady, "worldReady");
         this.eventBuffer = Objects.requireNonNull(eventBuffer, "eventBuffer");
         this.sseHub = Objects.requireNonNull(sseHub, "sseHub");
+        this.pingListener = pingListener;
     }
 
     @Override
@@ -52,5 +64,8 @@ public final class Mine3DSoundListener implements SoundEventListener {
         WorldEvent.AudioPing event = new WorldEvent.AudioPing(soundId, direction, distance, level.getGameTime());
         eventBuffer.push(event);
         sseHub.publish(event);
+        if (pingListener != null) {
+            pingListener.accept(event);
+        }
     }
 }
