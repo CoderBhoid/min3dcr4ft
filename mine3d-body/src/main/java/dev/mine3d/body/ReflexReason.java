@@ -1,0 +1,14 @@
+package dev.mine3d.body;
+
+public enum ReflexReason {
+    LAVA_OBSTRUCTION,
+    FIRE_OBSTRUCTION,
+    CACTUS_OBSTRUCTION,
+    POWDERED_SNOW_OBSTRUCTION,
+    LETHAL_DROP,
+    DROWNING,
+    LOW_FOOD,
+    LOW_HEALTH_EAT,
+    CREEPER_PROXIMITY,
+    INCOMING_DAMAGE
+}
