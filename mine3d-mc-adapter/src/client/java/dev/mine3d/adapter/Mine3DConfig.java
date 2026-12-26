@@ -1,0 +1,295 @@
+package dev.mine3d.adapter;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
+import com.google.gson.JsonParser;
+import dev.mine3d.bridge.mcp.McpServerConfig;
+import dev.mine3d.bridge.runtime.ChatSafetyGuard;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+
+public final class Mine3DConfig {
+    private static final Logger LOGGER = LoggerFactory.getLogger(Mine3DMod.MOD_ID + "-config");
+    private static final Gson PRETTY_GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
+
+    public static final String FILE_NAME = "mine3d.json";
+
+    private final String host;
+    private final int port;
+    private final int maxRequestsPerSecond;
+    private final int maxChatLength;
+    private final int maxLidarRays;
+    private final double maxLidarDistance;
+    private final long scanBudgetNanos;
+    private final int maxSectionsPerTick;
+    private final boolean autoDisablePauseOnLostFocus;
+    private final boolean allowNonLoopback;
+    private final long commandTimeoutMs;
+    private final long sessionIdleSeconds;
+    private final List<String> allowedChatCommands;
+
+    public Mine3DConfig(
+        String host,
+        int port,
+        int maxRequestsPerSecond,
+        int maxChatLength,
+        int maxLidarRays,
+        double maxLidarDistance,
+        long scanBudgetNanos,
+        int maxSectionsPerTick,
+        boolean autoDisablePauseOnLostFocus,
+        boolean allowNonLoopback,
+        long commandTimeoutMs,
+        long sessionIdleSeconds,
+        List<String> allowedChatCommands
+    ) {
+        this.host = Objects.requireNonNull(host, "host");
+        this.port = port;
+        this.maxRequestsPerSecond = maxRequestsPerSecond;
+        this.maxChatLength = maxChatLength;
+        this.maxLidarRays = maxLidarRays;
+        this.maxLidarDistance = maxLidarDistance;
+        this.scanBudgetNanos = scanBudgetNanos;
+        this.maxSectionsPerTick = maxSectionsPerTick;
+        this.autoDisablePauseOnLostFocus = autoDisablePauseOnLostFocus;
+        this.allowNonLoopback = allowNonLoopback;
+        this.commandTimeoutMs = commandTimeoutMs;
+        this.sessionIdleSeconds = sessionIdleSeconds;
+        Objects.requireNonNull(allowedChatCommands, "allowedChatCommands");
+        Set<String> normalized = new LinkedHashSet<>();
+        for (String command : allowedChatCommands) {
+            if (command != null && !command.isBlank()) {
+                normalized.add(ChatSafetyGuard.normalizeCommand(command));
+            }
+        }
+        List<String> sorted = new ArrayList<>(normalized);
+        Collections.sort(sorted);
+        this.allowedChatCommands = List.copyOf(sorted);
+    }
+
+    public static Mine3DConfig defaults() {
+        return new Mine3DConfig(
+            "127.0.0.1",
+            8080,
+            30,
+            256,
+            128,
+            64.0,
+            1_500_000L,
+            3,
+            true,
+            false,
+            2000L,
+            300L,
+            List.of()
+        );
+    }
+
+    public static Mine3DConfig loadOrCreate(Path configDir) {
+        Objects.requireNonNull(configDir, "configDir");
+        Path file = configDir.resolve(FILE_NAME);
+        Mine3DConfig defaults = defaults();
+        if (!Files.exists(file)) {
+            defaults.save(file);
+            return defaults;
+        }
+        try {
+            String raw = Files.readString(file, StandardCharsets.UTF_8);
+            JsonElement parsed = JsonParser.parseString(raw);
+            if (!parsed.isJsonObject()) {
+                LOGGER.warn("Invalid {} (expected JSON object); using defaults", file);
+                return defaults;
+            }
+            JsonObject obj = parsed.getAsJsonObject();
+            Mine3DConfig loaded = new Mine3DConfig(
+                readString(obj, "host", defaults.host),
+                readInt(obj, "port", defaults.port),
+                readInt(obj, "maxRequestsPerSecond", defaults.maxRequestsPerSecond),
+                readInt(obj, "maxChatLength", defaults.maxChatLength),
+                readInt(obj, "maxLidarRays", defaults.maxLidarRays),
+                readDouble(obj, "maxLidarDistance", defaults.maxLidarDistance),
+                readLong(obj, "scanBudgetNanos", defaults.scanBudgetNanos),
+                readInt(obj, "maxSectionsPerTick", defaults.maxSectionsPerTick),
+                readBoolean(obj, "autoDisablePauseOnLostFocus", defaults.autoDisablePauseOnLostFocus),
+                readBoolean(obj, "allowNonLoopback", defaults.allowNonLoopback),
+                readLong(obj, "commandTimeoutMs", defaults.commandTimeoutMs),
+                readLong(obj, "sessionIdleSeconds", defaults.sessionIdleSeconds),
+                readStringList(obj, "allowedChatCommands")
+            );
+            loaded.toMcpServerConfig();
+            if (loaded.scanBudgetNanos <= 0L || loaded.maxSectionsPerTick <= 0) {
+                LOGGER.warn("Invalid scan limits in {}; using defaults", file);
+                return defaults;
+            }
+            return loaded;
+        } catch (IOException | JsonParseException | IllegalArgumentException e) {
+            LOGGER.warn("Failed to load {}: {}; using defaults", file, e.getMessage());
+            return defaults;
+        }
+    }
+
+    public void save(Path file) {
+        Objects.requireNonNull(file, "file");
+        JsonObject obj = new JsonObject();
+        obj.addProperty("host", host);
+        obj.addProperty("port", port);
+        obj.addProperty("maxRequestsPerSecond", maxRequestsPerSecond);
+        obj.addProperty("maxChatLength", maxChatLength);
+        obj.addProperty("maxLidarRays", maxLidarRays);
+        obj.addProperty("maxLidarDistance", maxLidarDistance);
+        obj.addProperty("scanBudgetNanos", scanBudgetNanos);
+        obj.addProperty("maxSectionsPerTick", maxSectionsPerTick);
+        obj.addProperty("autoDisablePauseOnLostFocus", autoDisablePauseOnLostFocus);
+        obj.addProperty("allowNonLoopback", allowNonLoopback);
+        obj.addProperty("commandTimeoutMs", commandTimeoutMs);
+        obj.addProperty("sessionIdleSeconds", sessionIdleSeconds);
+        JsonArray commands = new JsonArray();
+        for (String command : allowedChatCommands) {
+            commands.add(command);
+        }
+        obj.add("allowedChatCommands", commands);
+        try {
+            if (file.getParent() != null) {
+                Files.createDirectories(file.getParent());
+            }
+            Files.writeString(file, PRETTY_GSON.toJson(obj) + System.lineSeparator(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            LOGGER.warn("Failed to write {}: {}", file, e.getMessage());
+        }
+    }
+
+    public McpServerConfig toMcpServerConfig() {
+        return new McpServerConfig(
+            host,
+            port,
+            maxRequestsPerSecond,
+            maxChatLength,
+            maxLidarRays,
+            maxLidarDistance,
+            autoDisablePauseOnLostFocus,
+            allowNonLoopback,
+            commandTimeoutMs,
+            sessionIdleSeconds,
+            Set.copyOf(allowedChatCommands)
+        );
+    }
+
+    public String host() {
+        return host;
+    }
+
+    public int port() {
+        return port;
+    }
+
+    public int maxRequestsPerSecond() {
+        return maxRequestsPerSecond;
+    }
+
+    public int maxChatLength() {
+        return maxChatLength;
+    }
+
+    public int maxLidarRays() {
+        return maxLidarRays;
+    }
+
+    public double maxLidarDistance() {
+        return maxLidarDistance;
+    }
+
+    public long scanBudgetNanos() {
+        return scanBudgetNanos;
+    }
+
+    public int maxSectionsPerTick() {
+        return maxSectionsPerTick;
+    }
+
+    public boolean autoDisablePauseOnLostFocus() {
+        return autoDisablePauseOnLostFocus;
+    }
+
+    public boolean allowNonLoopback() {
+        return allowNonLoopback;
+    }
+
+    public long commandTimeoutMs() {
+        return commandTimeoutMs;
+    }
+
+    public long sessionIdleSeconds() {
+        return sessionIdleSeconds;
+    }
+
+    public List<String> allowedChatCommands() {
+        return allowedChatCommands;
+    }
+
+    private static String readString(JsonObject obj, String key, String fallback) {
+        if (!hasNonNull(obj, key) || !obj.get(key).isJsonPrimitive()) {
+            return fallback;
+        }
+        return obj.get(key).getAsString();
+    }
+
+    private static int readInt(JsonObject obj, String key, int fallback) {
+        if (!hasNonNull(obj, key) || !obj.get(key).isJsonPrimitive()) {
+            return fallback;
+        }
+        return obj.get(key).getAsInt();
+    }
+
+    private static long readLong(JsonObject obj, String key, long fallback) {
+        if (!hasNonNull(obj, key) || !obj.get(key).isJsonPrimitive()) {
+            return fallback;
+        }
+        return obj.get(key).getAsLong();
+    }
+
+    private static double readDouble(JsonObject obj, String key, double fallback) {
+        if (!hasNonNull(obj, key) || !obj.get(key).isJsonPrimitive()) {
+            return fallback;
+        }
+        return obj.get(key).getAsDouble();
+    }
+
+    private static boolean readBoolean(JsonObject obj, String key, boolean fallback) {
+        if (!hasNonNull(obj, key) || !obj.get(key).isJsonPrimitive()) {
+            return fallback;
+        }
+        return obj.get(key).getAsBoolean();
+    }
+
+    private static List<String> readStringList(JsonObject obj, String key) {
+        if (!hasNonNull(obj, key) || !obj.get(key).isJsonArray()) {
+            return List.of();
+        }
+        List<String> values = new ArrayList<>();
+        for (JsonElement element : obj.getAsJsonArray(key)) {
+            if (element != null && element.isJsonPrimitive()) {
+                values.add(element.getAsString());
+            }
+        }
+        return values;
+    }
+
+    private static boolean hasNonNull(JsonObject obj, String key) {
+        return obj.has(key) && !obj.get(key).isJsonNull();
+    }
+}

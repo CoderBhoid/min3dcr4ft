@@ -40,6 +40,46 @@ dependencies {
     implementation project(':mine3d-builder')
     implementation project(':mine3d-body')
     implementation project(':mine3d-bridge')
+
+    include project(':mine3d-spatial')
+    include project(':mine3d-builder')
+    include project(':mine3d-body')
+    include project(':mine3d-bridge')
+}
+
+tasks.register('verifyVulkanSafety') {
+    group = 'verification'
+    description = 'Fails if mine3d-mc-adapter references raw OpenGL (org.lwjgl.opengl. or GL11).'
+    doLast {
+        def forbiddenTokens = ['org.lwjgl.opengl.', 'GL11']
+        def sourceDirs = [file('src/main/java'), file('src/client/java'), file('src/test/java')]
+        def violations = []
+
+        sourceDirs.each { dir ->
+            if (!dir.exists()) {
+                return
+            }
+            fileTree(dir: dir, include: '**/*.java').each { srcFile ->
+                srcFile.readLines('UTF-8').eachWithIndex { line, idx ->
+                    forbiddenTokens.each { token ->
+                        if (line.contains(token)) {
+                            violations << "${srcFile.path}:${idx + 1}: contains '${token}' -> ${line.trim()}"
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!violations.isEmpty()) {
+            throw new GradleException(
+                "Vulkan safety violation in :mine3d-mc-adapter:\n" + violations.join('\n')
+            )
+        }
+    }
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('verifyVulkanSafety')
 }
 
 processResources {
