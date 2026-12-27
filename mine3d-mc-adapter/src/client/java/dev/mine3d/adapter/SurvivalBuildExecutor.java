@@ -1,6 +1,9 @@
 package dev.mine3d.adapter;
 
 import com.google.gson.JsonObject;
+import dev.mine3d.body.AimActionGate;
+import dev.mine3d.body.AimConfig;
+import dev.mine3d.body.AimDecision;
 import dev.mine3d.body.BodyIntent;
 import dev.mine3d.body.NativeAStarPathfinder;
 import dev.mine3d.body.PathResult;
@@ -47,6 +50,7 @@ import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
@@ -60,6 +64,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -71,7 +76,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class SurvivalBuildExecutor {
     public static final int MAX_PLACEMENT_RETRIES = 3;
-    public static final double MAX_REACH_DIST = 4.2;
+    public static final double MAX_REACH_DIST = 4.45;
     public static final int CHECKPOINT_INTERVAL_STEPS = 20;
     public static final int VERIFY_WAIT_TICKS = 8;
 
@@ -87,20 +92,21 @@ public final class SurvivalBuildExecutor {
     );
     private static final int CONTAINER_SEARCH_RADIUS = 48;
     private static final double CONTAINER_REACH_DIST = 4.0;
-    private static final double STAND_REACH_DIST = 4.0;
+    private static final double STAND_REACH_DIST = 4.2;
     private static final int CONTAINER_SYNC_WAIT_TICKS = 2;
     private static final int CONTAINER_OPEN_TIMEOUT_TICKS = 40;
-    private static final int MAX_LOOK_TICKS = 8;
-    private static final float LOOK_TOLERANCE_DEGREES = 6.0f;
-    private static final double MAX_LOOK_STEP_DEGREES = 20.0;
+    private static final float FACING_YAW_TOLERANCE = 30.0f;
     private static final double INTERMEDIATE_HORIZ_TOLERANCE = 0.75;
     private static final double INTERMEDIATE_VERT_TOLERANCE = 1.5;
     private static final int MAX_STUCK_REPLANS = 3;
     private static final int MAX_BREAK_TICKS = 400;
+    private static final int MAX_STAND_CANDIDATE_PROBES = 32;
 
     private final SurvivalBuildStore store;
     private final SpatialCapturePipeline capturePipeline;
     private final ContainerSyncTracker containerTracker;
+    private final AimConfig aimConfig;
+    private final AimActionGate aimGate = new AimActionGate();
     private final BlockClassifier classifier = new BlockClassifier();
     private final NativeAStarPathfinder pathfinder = new NativeAStarPathfinder();
     private final PathingConstraints pathingConstraints = PathingConstraints.defaults();
@@ -137,10 +143,12 @@ public final class SurvivalBuildExecutor {
     private int stuckReplans;
     private int nudgeToggle;
 
-    private int lookTicks;
     private boolean awaitingVerify;
     private int verifyWaitTicks;
     private BlockPos3i activeScaffoldTarget;
+    private ScaffoldSupport activeScaffoldSupport;
+    private boolean wrongBlockBreakPending;
+    private int yawAlignAttemptedStep = -1;
     private boolean breakingActive;
     private BlockPos3i breakingTarget;
     private int breakingTicks;
@@ -157,11 +165,13 @@ public final class SurvivalBuildExecutor {
     public SurvivalBuildExecutor(
         Path buildsDir,
         SpatialCapturePipeline capturePipeline,
-        ContainerSyncTracker containerTracker
+        ContainerSyncTracker containerTracker,
+        AimConfig aimConfig
     ) {
         this.store = new SurvivalBuildStore(Objects.requireNonNull(buildsDir, "buildsDir"));
         this.capturePipeline = capturePipeline;
         this.containerTracker = containerTracker;
+        this.aimConfig = Objects.requireNonNull(aimConfig, "aimConfig");
     }
 
     public boolean hasActiveBuild() {
@@ -539,6 +549,7 @@ public final class SurvivalBuildExecutor {
             restockContainerBlockId = null;
             restockInteractSent = false;
             containerWaitTicks = 0;
+            aimGate.reset();
             return Optional.of(BodyIntent.IDLE);
         }
 
@@ -555,6 +566,25 @@ public final class SurvivalBuildExecutor {
                 restockInteractSent = false;
                 openedContainerByBuilder = false;
                 containerWaitTicks = 0;
+                aimGate.reset();
+                return Optional.of(BodyIntent.IDLE);
+            }
+            if (restockContainerPos != null) {
+                Direction face = selectFaceTowardPlayer(player, restockContainerPos);
+                Vec3 hitVec = computeClickVec(restockContainerPos, face, 0.5);
+                float[] targetAngles = anglesToward(player, hitVec);
+                AimDecision aim = aimGate.update(
+                    "restock:" + restockContainerPos.toKeyString(),
+                    player.getYRot(),
+                    player.getXRot(),
+                    targetAngles[0],
+                    targetAngles[1],
+                    aimConfig,
+                    true
+                );
+                if (aim.holdingGaze()) {
+                    return Optional.of(aimIntent(aim.yaw(), aim.pitch(), null, false));
+                }
             }
             return Optional.of(BodyIntent.IDLE);
         }
@@ -573,7 +603,7 @@ public final class SurvivalBuildExecutor {
             restockContainerPos = candidate.pos();
             restockContainerKind = candidate.kind();
             restockContainerBlockId = candidate.blockId();
-            lookTicks = 0;
+            aimGate.reset();
             clearPath();
         }
 
@@ -585,6 +615,7 @@ public final class SurvivalBuildExecutor {
                 restockContainerPos = null;
                 restockContainerKind = null;
                 restockContainerBlockId = null;
+                aimGate.reset();
                 clearPath();
                 return Optional.of(BodyIntent.IDLE);
             }
@@ -592,26 +623,35 @@ public final class SurvivalBuildExecutor {
         }
 
         clearPath();
-        float[] targetAngles = anglesToward(player, centerOf(restockContainerPos));
-        if (!withinLookTolerance(player, targetAngles[0], targetAngles[1]) && lookTicks < MAX_LOOK_TICKS) {
-            lookTicks++;
-            return Optional.of(lookIntent(player, targetAngles[0], targetAngles[1], null));
+        Direction face = selectFaceTowardPlayer(player, restockContainerPos);
+        Vec3 hitVec = computeClickVec(restockContainerPos, face, 0.5);
+        float[] targetAngles = anglesToward(player, hitVec);
+        AimDecision aim = aimGate.update(
+            "restock:" + restockContainerPos.toKeyString(),
+            player.getYRot(),
+            player.getXRot(),
+            targetAngles[0],
+            targetAngles[1],
+            aimConfig,
+            true
+        );
+        if (!aim.shouldAct()) {
+            return Optional.of(aimIntent(aim.yaw(), aim.pitch(), null, false));
         }
 
         if (mc.gameMode != null) {
             if (containerTracker != null) {
                 containerTracker.recordInteraction(restockContainerPos, restockContainerKind, restockContainerBlockId);
             }
-            Direction face = selectFaceTowardPlayer(player, restockContainerPos);
-            Vec3 hitVec = computeClickVec(restockContainerPos, face, 0.5);
+            logAimAudit("restock_open", restockContainerPos, aim, player);
             BlockPos mcPos = new BlockPos(restockContainerPos.x(), restockContainerPos.y(), restockContainerPos.z());
             mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, new BlockHitResult(hitVec, face, mcPos, false));
+            player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
             openedContainerByBuilder = true;
             restockInteractSent = true;
             containerWaitTicks = 0;
-            lookTicks = 0;
         }
-        return Optional.of(BodyIntent.IDLE);
+        return Optional.of(aimIntent(aim.yaw(), aim.pitch(), null, false));
     }
 
     private Optional<BodyIntent> tickScaffolding(
@@ -628,11 +668,30 @@ public final class SurvivalBuildExecutor {
 
         if (awaitingVerify) {
             verifyWaitTicks++;
+            ScaffoldSupport verifySupport = activeScaffoldSupport != null
+                ? activeScaffoldSupport
+                : findScaffoldSupport(level, activeScaffoldTarget);
+            boolean sneakVerify = verifySupport != null && isInteractableAt(level, verifySupport.pos());
+            Vec3 verifyHit = verifySupport != null ? scaffoldHitVec(verifySupport) : centerOf(activeScaffoldTarget);
+            float[] verifyAngles = anglesToward(player, verifyHit);
+            AimDecision aim = aimGate.update(
+                "scaffold:" + activeScaffoldTarget.toKeyString(),
+                player.getYRot(),
+                player.getXRot(),
+                verifyAngles[0],
+                verifyAngles[1],
+                aimConfig,
+                true
+            );
             if (isSolidAt(level, activeScaffoldTarget)) {
+                if (aim.holdingGaze() && verifyWaitTicks < VERIFY_WAIT_TICKS) {
+                    return Optional.of(aimIntent(aim.yaw(), aim.pitch(), null, sneakVerify));
+                }
                 scaffoldPlaced.add(activeScaffoldTarget);
                 awaitingVerify = false;
                 verifyWaitTicks = 0;
-                lookTicks = 0;
+                activeScaffoldSupport = null;
+                aimGate.reset();
                 activeScaffoldTarget = null;
                 saveCheckpointQuietly();
                 phase = SurvivalBuildPhase.PLANNING;
@@ -642,9 +701,12 @@ public final class SurvivalBuildExecutor {
             if (verifyWaitTicks >= VERIFY_WAIT_TICKS) {
                 awaitingVerify = false;
                 verifyWaitTicks = 0;
-                lookTicks = 0;
+                activeScaffoldSupport = null;
+                aimGate.reset();
             } else {
-                return Optional.of(BodyIntent.IDLE);
+                return Optional.of(aim.holdingGaze()
+                    ? aimIntent(aim.yaw(), aim.pitch(), null, sneakVerify)
+                    : BodyIntent.IDLE);
             }
         }
 
@@ -669,7 +731,7 @@ public final class SurvivalBuildExecutor {
                 return move;
             }
             if (activeScaffoldTarget.equals(BlockClassifier.toBlockPos3i(player.blockPosition()))) {
-                float pitch = SmoothLookController.stepPitch(player.getXRot(), 90.0f, (float) MAX_LOOK_STEP_DEGREES);
+                float pitch = SmoothLookController.stepPitch(player.getXRot(), 90.0f, aimConfig.maxLookStepDegrees());
                 int slot = ensureItemInHotbar(mc, player, scaffoldItem);
                 return Optional.of(new BodyIntent(false, false, false, false, true, false, false, false, slot >= 0 ? slot : null, null, player.getYRot(), pitch, false));
             }
@@ -680,6 +742,8 @@ public final class SurvivalBuildExecutor {
             BlockPos3i below = activeScaffoldTarget.add(0, -1, 0);
             if (scaffoldTargets.contains(below) && !isSolidAt(level, below)) {
                 activeScaffoldTarget = below;
+                activeScaffoldSupport = null;
+                aimGate.reset();
                 return Optional.of(BodyIntent.IDLE);
             }
             activeScaffoldTarget = null;
@@ -688,7 +752,7 @@ public final class SurvivalBuildExecutor {
             return Optional.of(BodyIntent.IDLE);
         }
 
-        Vec3 hitVec = computeClickVec(support.pos(), support.face(), support.face() == Face.UP ? 1.0 : support.face() == Face.DOWN ? 0.0 : 0.5);
+        Vec3 hitVec = scaffoldHitVec(support);
         if (player.getEyePosition().distanceTo(hitVec) > MAX_REACH_DIST) {
             Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, activeScaffoldTarget, Set.of(activeScaffoldTarget), STAND_REACH_DIST);
             if (move.isPresent()) {
@@ -709,21 +773,33 @@ public final class SurvivalBuildExecutor {
         }
 
         clearPath();
+        boolean sneakForSupport = isInteractableAt(level, support.pos());
         float[] angles = anglesToward(player, hitVec);
-        if (swapped || (!withinLookTolerance(player, angles[0], angles[1]) && lookTicks < MAX_LOOK_TICKS)) {
-            lookTicks++;
-            return Optional.of(lookIntent(player, angles[0], angles[1], hotbarSlot));
+        boolean readyToAct = !swapped && (!sneakForSupport || player.isShiftKeyDown());
+        AimDecision aim = aimGate.update(
+            "scaffold:" + activeScaffoldTarget.toKeyString(),
+            player.getYRot(),
+            player.getXRot(),
+            angles[0],
+            angles[1],
+            aimConfig,
+            readyToAct
+        );
+        if (!aim.shouldAct()) {
+            return Optional.of(aimIntent(aim.yaw(), aim.pitch(), hotbarSlot, sneakForSupport));
         }
 
         if (mc.gameMode != null) {
+            logAimAudit("scaffold_place", activeScaffoldTarget, aim, player);
             BlockPos mcSupport = new BlockPos(support.pos().x(), support.pos().y(), support.pos().z());
             Direction mcFace = toMcDirection(support.face());
             mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, new BlockHitResult(hitVec, mcFace, mcSupport, false));
+            player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
+            activeScaffoldSupport = support;
             awaitingVerify = true;
             verifyWaitTicks = 0;
-            lookTicks = 0;
         }
-        return Optional.of(lookIntent(player, angles[0], angles[1], hotbarSlot));
+        return Optional.of(aimIntent(aim.yaw(), aim.pitch(), hotbarSlot, sneakForSupport));
     }
 
     private Optional<BodyIntent> tickBuilding(
@@ -735,7 +811,7 @@ public final class SurvivalBuildExecutor {
         EphemeralEventBuffer eventBuffer,
         SseEventHub sseHub
     ) {
-        if (!awaitingVerify && !breakingActive) {
+        if (!awaitingVerify && !breakingActive && !wrongBlockBreakPending) {
             stepCursor = nextPendingStepIndex(level, steps, stepCursor, expectedByPos);
             if (stepCursor >= steps.size()) {
                 phase = SurvivalBuildPhase.PLANNING;
@@ -751,16 +827,31 @@ public final class SurvivalBuildExecutor {
         }
 
         PlacementStep step = steps.get(stepCursor);
-        if (breakingActive) {
+        if (breakingActive || wrongBlockBreakPending) {
             return continueBreakingWrongBlock(mc, player, level, step.target(), walkabilityGrid);
         }
 
         if (awaitingVerify) {
             verifyWaitTicks++;
+            Vec3 verifyHit = computeClickVec(step.supportPos(), step.clickFace(), step.hitY());
+            float[] verifyAngles = anglesToward(player, verifyHit);
+            boolean sneakVerify = isInteractableAt(level, step.supportPos());
+            AimDecision aim = aimGate.update(
+                buildAimKey(stepCursor, step.target()),
+                player.getYRot(),
+                player.getXRot(),
+                verifyAngles[0],
+                verifyAngles[1],
+                aimConfig,
+                true
+            );
             if (matchesLiveStep(level, step)) {
+                if (aim.holdingGaze() && verifyWaitTicks < VERIFY_WAIT_TICKS) {
+                    return Optional.of(aimIntent(aim.yaw(), aim.pitch(), null, sneakVerify));
+                }
                 awaitingVerify = false;
                 verifyWaitTicks = 0;
-                lookTicks = 0;
+                aimGate.reset();
                 stepCursor++;
                 if (stepCursor % CHECKPOINT_INTERVAL_STEPS == 0) {
                     saveCheckpointQuietly();
@@ -772,15 +863,18 @@ public final class SurvivalBuildExecutor {
                 return Optional.of(BodyIntent.IDLE);
             }
             if (verifyWaitTicks < VERIFY_WAIT_TICKS) {
-                return Optional.of(BodyIntent.IDLE);
+                return Optional.of(aim.holdingGaze()
+                    ? aimIntent(aim.yaw(), aim.pitch(), null, sneakVerify)
+                    : BodyIntent.IDLE);
             }
             awaitingVerify = false;
             verifyWaitTicks = 0;
-            lookTicks = 0;
+            aimGate.reset();
             int attempts = retriesByStep.merge(stepCursor, 1, Integer::sum);
             if (SurvivalBuildPlanner.shouldRetry(retriesByStep, stepCursor, MAX_PLACEMENT_RETRIES)) {
                 BlockPos mcTarget = new BlockPos(step.target().x(), step.target().y(), step.target().z());
                 if (!level.getBlockState(mcTarget).isAir()) {
+                    wrongBlockBreakPending = true;
                     return beginBreakingBlock(mc, player, step.target());
                 }
                 return Optional.of(BodyIntent.IDLE);
@@ -814,9 +908,13 @@ public final class SurvivalBuildExecutor {
         Vec3 hitVec = computeClickVec(step.supportPos(), step.clickFace(), step.hitY());
         double targetDist = player.getEyePosition().distanceTo(centerOf(step.target()));
         double hitDist = player.getEyePosition().distanceTo(hitVec);
+        boolean directional = isDirectionalStep(step);
+        Float preferredYaw = directional ? step.yaw() : null;
+        float[] angles = anglesToward(player, hitVec);
+        boolean outOfReach = intersects || targetDist > MAX_REACH_DIST || hitDist > MAX_REACH_DIST;
 
-        if (intersects || targetDist > MAX_REACH_DIST || hitDist > MAX_REACH_DIST) {
-            Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, step.target(), avoidSet, STAND_REACH_DIST);
+        if (outOfReach) {
+            Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, step.target(), avoidSet, STAND_REACH_DIST, preferredYaw, hitVec);
             if (move.isPresent()) {
                 return move;
             }
@@ -831,24 +929,64 @@ public final class SurvivalBuildExecutor {
             return Optional.of(BodyIntent.IDLE);
         }
 
+        if (requiresFacingYaw(step) && yawDiffDegrees(angles[0], step.yaw()) > FACING_YAW_TOLERANCE) {
+            BlockPos3i playerPos = BlockClassifier.toBlockPos3i(player.blockPosition());
+            boolean movingForThisStep = !currentPath.isEmpty() && step.target().equals(navGoal);
+            if (movingForThisStep) {
+                if (pathIndex >= currentPath.size() - 1 && playerPos.equals(currentPath.get(currentPath.size() - 1))) {
+                    clearPath();
+                    yawAlignAttemptedStep = stepCursor;
+                } else {
+                    Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, step.target(), avoidSet, STAND_REACH_DIST, preferredYaw, hitVec);
+                    if (move.isPresent()) {
+                        return move;
+                    }
+                    yawAlignAttemptedStep = stepCursor;
+                }
+            } else if (yawAlignAttemptedStep != stepCursor) {
+                BlockPos3i aligned = findStandTile(walkabilityGrid, playerPos, step.target(), avoidSet, STAND_REACH_DIST, preferredYaw, hitVec);
+                if (aligned != null
+                    && !aligned.equals(playerPos)
+                    && yawDiffDegrees(yawFromTileToPoint(aligned, hitVec), step.yaw()) <= FACING_YAW_TOLERANCE) {
+                    PathResult path = findPathWithWaterFallback(walkabilityGrid, playerPos, aligned, player.isInWater());
+                    if (path instanceof PathResult.Found found && !found.path().isEmpty()) {
+                        startPath(step.target(), found);
+                        Optional<BodyIntent> move = followCurrentPath(player, walkabilityGrid, step.target(), avoidSet, STAND_REACH_DIST, preferredYaw, hitVec);
+                        if (move.isPresent()) {
+                            return move;
+                        }
+                    }
+                }
+                yawAlignAttemptedStep = stepCursor;
+            }
+        }
+
         clearPath();
         boolean sneakForSupport = isInteractableAt(level, step.supportPos());
-        if (swapped
-            || (!withinLookTolerance(player, step.yaw(), step.pitch()) && lookTicks < MAX_LOOK_TICKS)
-            || (sneakForSupport && !player.isShiftKeyDown() && lookTicks < MAX_LOOK_TICKS)) {
-            lookTicks++;
-            return Optional.of(lookIntent(player, step.yaw(), step.pitch(), hotbarSlot, sneakForSupport));
+        boolean readyToAct = !swapped && (!sneakForSupport || player.isShiftKeyDown());
+        AimDecision aim = aimGate.update(
+            buildAimKey(stepCursor, step.target()),
+            player.getYRot(),
+            player.getXRot(),
+            angles[0],
+            angles[1],
+            aimConfig,
+            readyToAct
+        );
+        if (!aim.shouldAct()) {
+            return Optional.of(aimIntent(aim.yaw(), aim.pitch(), hotbarSlot, sneakForSupport));
         }
 
         if (mc.gameMode != null) {
+            logAimAudit("build_place", step.target(), aim, player);
             BlockPos mcSupport = new BlockPos(step.supportPos().x(), step.supportPos().y(), step.supportPos().z());
             Direction mcFace = toMcDirection(step.clickFace());
             mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, new BlockHitResult(hitVec, mcFace, mcSupport, false));
+            player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
             awaitingVerify = true;
             verifyWaitTicks = 0;
-            lookTicks = 0;
         }
-        return Optional.of(lookIntent(player, step.yaw(), step.pitch(), hotbarSlot, sneakForSupport));
+        return Optional.of(aimIntent(aim.yaw(), aim.pitch(), hotbarSlot, sneakForSupport));
     }
 
     private Optional<BodyIntent> tickTeardown(
@@ -889,6 +1027,7 @@ public final class SurvivalBuildExecutor {
             scaffoldPlaced.remove(pos);
             scaffoldTeardownCursor++;
             stopActiveBreak(mc);
+            aimGate.reset();
             saveCheckpointQuietly();
             if (scaffoldPlaced.isEmpty()) {
                 completeBuild(gameTime, eventBuffer, sseHub);
@@ -900,6 +1039,7 @@ public final class SurvivalBuildExecutor {
         Vec3 targetCenter = centerOf(pos);
         if (player.getEyePosition().distanceTo(targetCenter) > MAX_REACH_DIST) {
             stopActiveBreak(mc);
+            aimGate.reset();
             Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, pos, Set.of(pos), STAND_REACH_DIST);
             if (move.isPresent()) {
                 return move;
@@ -913,17 +1053,12 @@ public final class SurvivalBuildExecutor {
 
         clearPath();
         float[] angles = anglesToward(player, targetCenter);
-        if (!withinLookTolerance(player, angles[0], angles[1]) && lookTicks < MAX_LOOK_TICKS) {
-            lookTicks++;
-            return Optional.of(lookIntent(player, angles[0], angles[1], null));
-        }
-
-        return continueBreakingBlock(mc, player, pos, angles[0], angles[1]);
+        return continueBreakingBlock(mc, player, pos, angles[0], angles[1], "teardown_break");
     }
 
     private Optional<BodyIntent> beginBreakingBlock(Minecraft mc, LocalPlayer player, BlockPos3i target) {
         float[] angles = anglesToward(player, centerOf(target));
-        return continueBreakingBlock(mc, player, target, angles[0], angles[1]);
+        return continueBreakingBlock(mc, player, target, angles[0], angles[1], "wrong_block_break");
     }
 
     private Optional<BodyIntent> continueBreakingWrongBlock(
@@ -936,16 +1071,19 @@ public final class SurvivalBuildExecutor {
         BlockPos mcTarget = new BlockPos(target.x(), target.y(), target.z());
         if (level.getBlockState(mcTarget).isAir()) {
             stopActiveBreak(mc);
-            lookTicks = 0;
+            wrongBlockBreakPending = false;
+            aimGate.reset();
             return Optional.of(BodyIntent.IDLE);
         }
         if (player.getEyePosition().distanceTo(centerOf(target)) > MAX_REACH_DIST) {
             stopActiveBreak(mc);
+            aimGate.reset();
             Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, target, Set.of(target), STAND_REACH_DIST);
             return move.isPresent() ? move : Optional.of(BodyIntent.IDLE);
         }
+        clearPath();
         float[] angles = anglesToward(player, centerOf(target));
-        return continueBreakingBlock(mc, player, target, angles[0], angles[1]);
+        return continueBreakingBlock(mc, player, target, angles[0], angles[1], "wrong_block_break");
     }
 
     private Optional<BodyIntent> continueBreakingBlock(
@@ -953,7 +1091,8 @@ public final class SurvivalBuildExecutor {
         LocalPlayer player,
         BlockPos3i target,
         float targetYaw,
-        float targetPitch
+        float targetPitch,
+        String auditKind
     ) {
         if (mc.gameMode == null) {
             return Optional.of(BodyIntent.IDLE);
@@ -961,20 +1100,38 @@ public final class SurvivalBuildExecutor {
         BlockPos mcPos = new BlockPos(target.x(), target.y(), target.z());
         Direction face = selectFaceTowardPlayer(player, target);
         if (!breakingActive || !target.equals(breakingTarget)) {
-            stopActiveBreak(mc);
+            if (breakingActive) {
+                stopActiveBreak(mc);
+            }
+            AimDecision aim = aimGate.update(
+                "break:" + auditKind + ":" + target.toKeyString(),
+                player.getYRot(),
+                player.getXRot(),
+                targetYaw,
+                targetPitch,
+                aimConfig,
+                true
+            );
+            if (!aim.shouldAct()) {
+                return Optional.of(aimIntent(aim.yaw(), aim.pitch(), null, false));
+            }
+            logAimAudit(auditKind, target, aim, player);
             mc.gameMode.startDestroyBlock(mcPos, face);
+            player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
             breakingActive = true;
             breakingTarget = target;
             breakingTicks = 1;
-        } else {
-            mc.gameMode.continueDestroyBlock(mcPos, face);
-            breakingTicks++;
-            if (breakingTicks > MAX_BREAK_TICKS) {
-                stopActiveBreak(mc);
-                return Optional.of(BodyIntent.IDLE);
-            }
+            return Optional.of(aimIntent(aim.yaw(), aim.pitch(), null, false));
         }
-        return Optional.of(lookIntent(player, targetYaw, targetPitch, null));
+        mc.gameMode.continueDestroyBlock(mcPos, face);
+        breakingTicks++;
+        if (breakingTicks > MAX_BREAK_TICKS) {
+            stopActiveBreak(mc);
+            wrongBlockBreakPending = false;
+            aimGate.reset();
+            return Optional.of(BodyIntent.IDLE);
+        }
+        return Optional.of(lookIntent(player, targetYaw, targetPitch, null, false));
     }
 
     private void stopActiveBreak(Minecraft mc) {
@@ -1036,9 +1193,21 @@ public final class SurvivalBuildExecutor {
         Set<BlockPos3i> avoidStandingIn,
         double maxReach
     ) {
+        return navigateToReach(player, grid, target, avoidStandingIn, maxReach, null, centerOf(target));
+    }
+
+    private Optional<BodyIntent> navigateToReach(
+        LocalPlayer player,
+        WalkabilityGrid grid,
+        BlockPos3i target,
+        Set<BlockPos3i> avoidStandingIn,
+        double maxReach,
+        Float preferredYaw,
+        Vec3 aimPoint
+    ) {
         BlockPos3i playerPos = BlockClassifier.toBlockPos3i(player.blockPosition());
         if (currentPath.isEmpty() || pathIndex >= currentPath.size() || !target.equals(navGoal)) {
-            BlockPos3i standTile = findStandTile(grid, playerPos, target, avoidStandingIn, maxReach);
+            BlockPos3i standTile = findStandTile(grid, playerPos, target, avoidStandingIn, maxReach, preferredYaw, aimPoint);
             if (standTile == null) {
                 return Optional.empty();
             }
@@ -1046,13 +1215,29 @@ public final class SurvivalBuildExecutor {
             if (!(path instanceof PathResult.Found found) || found.path().isEmpty()) {
                 return Optional.empty();
             }
-            currentPath = new ArrayList<>(found.path());
-            pathIndex = currentPath.size() > 1 ? 1 : 0;
-            navGoal = target;
-            stuckReplans = 0;
-            watchdog.resetForNewWaypoint(currentPath.get(pathIndex));
+            startPath(target, found);
         }
+        return followCurrentPath(player, grid, target, avoidStandingIn, maxReach, preferredYaw, aimPoint);
+    }
 
+    private void startPath(BlockPos3i target, PathResult.Found found) {
+        currentPath = new ArrayList<>(found.path());
+        pathIndex = currentPath.size() > 1 ? 1 : 0;
+        navGoal = target;
+        stuckReplans = 0;
+        watchdog.resetForNewWaypoint(currentPath.get(pathIndex));
+    }
+
+    private Optional<BodyIntent> followCurrentPath(
+        LocalPlayer player,
+        WalkabilityGrid grid,
+        BlockPos3i target,
+        Set<BlockPos3i> avoidStandingIn,
+        double maxReach,
+        Float preferredYaw,
+        Vec3 aimPoint
+    ) {
+        BlockPos3i playerPos = BlockClassifier.toBlockPos3i(player.blockPosition());
         while (pathIndex < currentPath.size() - 1 && isWaypointReached(playerPos, currentPath.get(pathIndex), player)) {
             pathIndex++;
             watchdog.reset();
@@ -1072,7 +1257,7 @@ public final class SurvivalBuildExecutor {
                 return Optional.empty();
             }
             nudge = action == StuckWatchdog.Action.REPLAN;
-            BlockPos3i standTile = findStandTile(grid, playerPos, target, avoidStandingIn, maxReach);
+            BlockPos3i standTile = findStandTile(grid, playerPos, target, avoidStandingIn, maxReach, preferredYaw, aimPoint);
             if (standTile == null) {
                 clearPath();
                 return Optional.empty();
@@ -1109,9 +1294,21 @@ public final class SurvivalBuildExecutor {
         Set<BlockPos3i> avoidStandingIn,
         double maxReach
     ) {
+        return findStandTile(grid, playerPos, target, avoidStandingIn, maxReach, null, centerOf(target));
+    }
+
+    private BlockPos3i findStandTile(
+        WalkabilityGrid grid,
+        BlockPos3i playerPos,
+        BlockPos3i target,
+        Set<BlockPos3i> avoidStandingIn,
+        double maxReach,
+        Float preferredYaw,
+        Vec3 aimPoint
+    ) {
         List<BlockPos3i> candidates = new ArrayList<>();
         double maxReachSq = maxReach * maxReach;
-        for (int dy = -2; dy <= 2; dy++) {
+        for (int dy = -4; dy <= 2; dy++) {
             int y = target.y() + dy;
             for (int dx = -3; dx <= 3; dx++) {
                 int x = target.x() + dx;
@@ -1142,12 +1339,28 @@ public final class SurvivalBuildExecutor {
                 }
             }
         }
-        candidates.sort(Comparator.comparingLong(playerPos::distanceSquared)
-            .thenComparing(Blueprint.POS_ORDER));
+        if (preferredYaw != null) {
+            candidates.sort(Comparator
+                .comparingInt((BlockPos3i c) -> yawDiffDegrees(yawFromTileToPoint(c, aimPoint), preferredYaw) <= FACING_YAW_TOLERANCE ? 0 : 1)
+                .thenComparingInt((BlockPos3i c) -> (int) (yawDiffDegrees(yawFromTileToPoint(c, aimPoint), preferredYaw) / 15.0f))
+                .thenComparingInt((BlockPos3i c) -> Math.abs(c.y() - playerPos.y()) <= 1 ? 0 : 1)
+                .thenComparingLong(playerPos::distanceSquared)
+                .thenComparing(Blueprint.POS_ORDER));
+        } else {
+            candidates.sort(Comparator
+                .comparingInt((BlockPos3i c) -> Math.abs(c.y() - playerPos.y()) <= 1 ? 0 : 1)
+                .thenComparingLong(playerPos::distanceSquared)
+                .thenComparing(Blueprint.POS_ORDER));
+        }
+        int probes = 0;
         for (BlockPos3i candidate : candidates) {
             if (candidate.equals(playerPos)) {
                 return candidate;
             }
+            if (probes >= MAX_STAND_CANDIDATE_PROBES) {
+                break;
+            }
+            probes++;
             PathResult test = findPathWithWaterFallback(grid, playerPos, candidate, false);
             if (test instanceof PathResult.Found) {
                 return candidate;
@@ -1520,6 +1733,7 @@ public final class SurvivalBuildExecutor {
         this.lastError = record.lastError();
         this.elapsedTicks = record.elapsedTicks();
         this.active = markActive;
+        this.yawAlignAttemptedStep = -1;
         resetSubState();
         triedContainers.clear();
         restockTargetCounts.clear();
@@ -1549,6 +1763,7 @@ public final class SurvivalBuildExecutor {
         phase = null;
         lastError = null;
         elapsedTicks = 0L;
+        yawAlignAttemptedStep = -1;
         triedContainers.clear();
         restockTargetCounts.clear();
         resetSubState();
@@ -1558,6 +1773,7 @@ public final class SurvivalBuildExecutor {
     private void resetSubState() {
         resetTransientActionState();
         activeScaffoldTarget = null;
+        activeScaffoldSupport = null;
         restockContainerPos = null;
         restockContainerKind = null;
         restockContainerBlockId = null;
@@ -1567,9 +1783,10 @@ public final class SurvivalBuildExecutor {
 
     private void resetTransientActionState() {
         clearPath();
-        lookTicks = 0;
+        aimGate.reset();
         awaitingVerify = false;
         verifyWaitTicks = 0;
+        wrongBlockBreakPending = false;
     }
 
     private void clearPath() {
@@ -1839,6 +2056,53 @@ public final class SurvivalBuildExecutor {
         return dz >= 0.0 ? Direction.SOUTH : Direction.NORTH;
     }
 
+    private static Vec3 scaffoldHitVec(ScaffoldSupport support) {
+        return computeClickVec(support.pos(), support.face(), support.face() == Face.UP ? 1.0 : support.face() == Face.DOWN ? 0.0 : 0.5);
+    }
+
+    private static String buildAimKey(int cursor, BlockPos3i target) {
+        return "build:" + cursor + ":" + target.toKeyString();
+    }
+
+    private static boolean isDirectionalStep(PlacementStep step) {
+        Map<String, String> props = step.state().properties();
+        if (props.containsKey("facing") || props.containsKey("axis") || props.containsKey("rotation")) {
+            return true;
+        }
+        String blockId = step.state().blockId();
+        return blockId.endsWith("_stairs")
+            || blockId.endsWith("_door")
+            || blockId.endsWith("_trapdoor")
+            || blockId.endsWith("_slab")
+            || blockId.endsWith("_log");
+    }
+
+    private static boolean requiresFacingYaw(PlacementStep step) {
+        BlockStateSpec state = step.state();
+        return state.properties().containsKey("facing")
+            && (state.isDoor() || state.isBed() || state.blockId().endsWith("_stairs"));
+    }
+
+    private static float yawFromTileToPoint(BlockPos3i tile, Vec3 aimPoint) {
+        return SmoothLookController.yawToward(aimPoint.x - (tile.x() + 0.5), aimPoint.z - (tile.z() + 0.5));
+    }
+
+    private static float yawDiffDegrees(float yawA, float yawB) {
+        return Math.abs(SmoothLookController.wrapDegrees(yawA - yawB));
+    }
+
+    private static void logAimAudit(String kind, BlockPos3i target, AimDecision aim, LocalPlayer player) {
+        LOGGER.info(
+            "AIM_AUDIT kind={} target={} yawErr={} pitchErr={} settleTicks={} sneak={}",
+            kind,
+            target.toKeyString(),
+            String.format(Locale.ROOT, "%.2f", aim.yawErrorDegrees()),
+            String.format(Locale.ROOT, "%.2f", aim.pitchErrorDegrees()),
+            aim.settledTicks(),
+            player.isShiftKeyDown()
+        );
+    }
+
     private static float[] anglesToward(LocalPlayer player, Vec3 target) {
         Vec3 eye = player.getEyePosition();
         double dx = target.x - eye.x;
@@ -1849,21 +2113,15 @@ public final class SurvivalBuildExecutor {
         return new float[]{yaw, pitch};
     }
 
-    private static boolean withinLookTolerance(LocalPlayer player, float targetYaw, float targetPitch) {
-        float yawDelta = Math.abs(SmoothLookController.wrapDegrees(targetYaw - player.getYRot()));
-        float pitchDelta = Math.abs(targetPitch - player.getXRot());
-        return yawDelta <= LOOK_TOLERANCE_DEGREES && pitchDelta <= LOOK_TOLERANCE_DEGREES;
+    private static BodyIntent aimIntent(float yaw, float pitch, Integer hotbarSlot, boolean sneak) {
+        return new BodyIntent(false, false, false, false, false, sneak, false, false, hotbarSlot, null, yaw, pitch, false);
     }
 
-    private static BodyIntent lookIntent(LocalPlayer player, float targetYaw, float targetPitch, Integer hotbarSlot) {
-        return lookIntent(player, targetYaw, targetPitch, hotbarSlot, false);
-    }
-
-    private static BodyIntent lookIntent(LocalPlayer player, float targetYaw, float targetPitch, Integer hotbarSlot, boolean sneak) {
-        float maxStep = (float) MAX_LOOK_STEP_DEGREES;
+    private BodyIntent lookIntent(LocalPlayer player, float targetYaw, float targetPitch, Integer hotbarSlot, boolean sneak) {
+        float maxStep = aimConfig.maxLookStepDegrees();
         float yaw = SmoothLookController.stepYaw(player.getYRot(), targetYaw, maxStep);
         float pitch = SmoothLookController.stepPitch(player.getXRot(), targetPitch, maxStep);
-        return new BodyIntent(false, false, false, false, false, sneak, false, false, hotbarSlot, null, yaw, pitch, false);
+        return aimIntent(yaw, pitch, hotbarSlot, sneak);
     }
 
     private static String formatMissing(Map<String, Integer> missing) {

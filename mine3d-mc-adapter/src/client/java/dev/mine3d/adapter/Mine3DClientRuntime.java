@@ -2,6 +2,7 @@ package dev.mine3d.adapter;
 
 import com.google.gson.JsonObject;
 import com.mojang.authlib.GameProfile;
+import dev.mine3d.body.AimConfig;
 import dev.mine3d.body.AudioThreat;
 import dev.mine3d.body.AutonomousBodyController;
 import dev.mine3d.body.BodyIntent;
@@ -13,6 +14,11 @@ import dev.mine3d.body.BodyTickContext;
 import dev.mine3d.body.BodyTickResult;
 import dev.mine3d.body.Goal;
 import dev.mine3d.body.HazardProbe;
+import dev.mine3d.body.NativeAStarPathfinder;
+import dev.mine3d.body.PathingConstraints;
+import dev.mine3d.body.SafetyReflexConfig;
+import dev.mine3d.body.SafetyReflexEngine;
+import dev.mine3d.body.StuckWatchdog;
 import dev.mine3d.bridge.mcp.BlueprintStore;
 import dev.mine3d.bridge.mcp.CoreMcpTools;
 import dev.mine3d.bridge.mcp.EmbeddedMcpServer;
@@ -120,7 +126,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private final AddonRegistry addonRegistry = new AddonRegistry();
     private final BlueprintStore blueprintStore = new BlueprintStore();
     private final ClientCommandQueue commandQueue = new ClientCommandQueue();
-    private final AutonomousBodyController bodyController = new AutonomousBodyController();
+    private AutonomousBodyController bodyController = new AutonomousBodyController();
     private final ClientInputActuator actuator = new ClientInputActuator();
     private final BlockClassifier bodyClassifier = new BlockClassifier();
     private final BlockPos.MutableBlockPos probePos = new BlockPos.MutableBlockPos();
@@ -157,6 +163,14 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         Path gameDir = FabricLoader.getInstance().getGameDir();
 
         config = Mine3DConfig.loadOrCreate(configDir);
+        AimConfig aimConfig = config.toAimConfig();
+        bodyController = new AutonomousBodyController(
+            new SafetyReflexEngine(SafetyReflexConfig.defaults()),
+            new NativeAStarPathfinder(),
+            PathingConstraints.defaults(),
+            StuckWatchdog.defaults(),
+            aimConfig
+        );
         McpServerConfig mcpConfig = config.toMcpServerConfig();
         codec = new SpatialMemoryCodec(gameDir.resolve("mine3d").resolve("spatial"));
         focusController = new SessionFocusController(
@@ -180,7 +194,8 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         survivalExecutor = new SurvivalBuildExecutor(
             gameDir.resolve("mine3d").resolve("builds"),
             capturePipeline,
-            containerTracker
+            containerTracker,
+            aimConfig
         );
 
         CreativeBuildExecutor.INSTANCE.setCompletionListener(

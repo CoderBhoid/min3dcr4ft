@@ -7,6 +7,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import dev.mine3d.body.AimConfig;
 import dev.mine3d.bridge.mcp.McpServerConfig;
 import dev.mine3d.bridge.runtime.ChatSafetyGuard;
 import org.slf4j.Logger;
@@ -42,6 +43,10 @@ public final class Mine3DConfig {
     private final long commandTimeoutMs;
     private final long sessionIdleSeconds;
     private final List<String> allowedChatCommands;
+    private final boolean naturalLookEnabled;
+    private final double aimToleranceDegrees;
+    private final int settleTicksBeforeAct;
+    private final int postActHoldTicks;
 
     public Mine3DConfig(
         String host,
@@ -56,7 +61,11 @@ public final class Mine3DConfig {
         boolean allowNonLoopback,
         long commandTimeoutMs,
         long sessionIdleSeconds,
-        List<String> allowedChatCommands
+        List<String> allowedChatCommands,
+        boolean naturalLookEnabled,
+        double aimToleranceDegrees,
+        int settleTicksBeforeAct,
+        int postActHoldTicks
     ) {
         this.host = Objects.requireNonNull(host, "host");
         this.port = port;
@@ -80,6 +89,10 @@ public final class Mine3DConfig {
         List<String> sorted = new ArrayList<>(normalized);
         Collections.sort(sorted);
         this.allowedChatCommands = List.copyOf(sorted);
+        this.naturalLookEnabled = naturalLookEnabled;
+        this.aimToleranceDegrees = aimToleranceDegrees;
+        this.settleTicksBeforeAct = settleTicksBeforeAct;
+        this.postActHoldTicks = postActHoldTicks;
     }
 
     public static Mine3DConfig defaults() {
@@ -96,7 +109,11 @@ public final class Mine3DConfig {
             false,
             2000L,
             300L,
-            List.of()
+            List.of(),
+            true,
+            4.5,
+            1,
+            3
         );
     }
 
@@ -129,13 +146,25 @@ public final class Mine3DConfig {
                 readBoolean(obj, "allowNonLoopback", defaults.allowNonLoopback),
                 readLong(obj, "commandTimeoutMs", defaults.commandTimeoutMs),
                 readLong(obj, "sessionIdleSeconds", defaults.sessionIdleSeconds),
-                readStringList(obj, "allowedChatCommands")
+                readStringList(obj, "allowedChatCommands"),
+                readBoolean(obj, "naturalLookEnabled", defaults.naturalLookEnabled),
+                readDouble(obj, "aimToleranceDegrees", defaults.aimToleranceDegrees),
+                readInt(obj, "settleTicksBeforeAct", defaults.settleTicksBeforeAct),
+                readInt(obj, "postActHoldTicks", defaults.postActHoldTicks)
             );
             loaded.toMcpServerConfig();
             if (loaded.scanBudgetNanos <= 0L || loaded.maxSectionsPerTick <= 0) {
                 LOGGER.warn("Invalid scan limits in {}; using defaults", file);
                 return defaults;
             }
+            if (!Double.isFinite(loaded.aimToleranceDegrees)
+                || loaded.aimToleranceDegrees <= 0.0
+                || loaded.settleTicksBeforeAct < 0
+                || loaded.postActHoldTicks < 0) {
+                LOGGER.warn("Invalid aim settings in {}; using defaults", file);
+                return defaults;
+            }
+            loaded.toAimConfig();
             return loaded;
         } catch (IOException | JsonParseException | IllegalArgumentException e) {
             LOGGER.warn("Failed to load {}: {}; using defaults", file, e.getMessage());
@@ -163,6 +192,10 @@ public final class Mine3DConfig {
             commands.add(command);
         }
         obj.add("allowedChatCommands", commands);
+        obj.addProperty("naturalLookEnabled", naturalLookEnabled);
+        obj.addProperty("aimToleranceDegrees", aimToleranceDegrees);
+        obj.addProperty("settleTicksBeforeAct", settleTicksBeforeAct);
+        obj.addProperty("postActHoldTicks", postActHoldTicks);
         try {
             if (file.getParent() != null) {
                 Files.createDirectories(file.getParent());
@@ -239,6 +272,32 @@ public final class Mine3DConfig {
 
     public List<String> allowedChatCommands() {
         return allowedChatCommands;
+    }
+
+    public boolean naturalLookEnabled() {
+        return naturalLookEnabled;
+    }
+
+    public double aimToleranceDegrees() {
+        return aimToleranceDegrees;
+    }
+
+    public int settleTicksBeforeAct() {
+        return settleTicksBeforeAct;
+    }
+
+    public int postActHoldTicks() {
+        return postActHoldTicks;
+    }
+
+    public AimConfig toAimConfig() {
+        return new AimConfig(
+            naturalLookEnabled,
+            (float) aimToleranceDegrees,
+            settleTicksBeforeAct,
+            postActHoldTicks,
+            20.0f
+        );
     }
 
     private static String readString(JsonObject obj, String key, String fallback) {

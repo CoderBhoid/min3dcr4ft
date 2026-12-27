@@ -263,10 +263,14 @@ public final class SpatialCapturePipeline {
 
         latestEgoView.set(store.buildEgoView(agentPos, facing, dimension, innerShell, nearbyEntities, tick));
 
-        if (System.nanoTime() >= deadline && dirtySections.isEmpty()) {
+        boolean allowBackgroundFloor = dirtySections.isEmpty() && tick % 10L == 0L;
+        if (System.nanoTime() >= deadline && dirtySections.isEmpty() && !allowBackgroundFloor) {
             return;
         }
-        scanMidShellSections(level, dimension, agentPos, nearbyEntities, tick, deadline);
+        long scanDeadline = allowBackgroundFloor
+            ? Math.max(deadline, System.nanoTime() + DIRTY_BURST_BUDGET_NANOS)
+            : deadline;
+        scanMidShellSections(level, dimension, agentPos, nearbyEntities, tick, scanDeadline);
     }
 
     private PlayerStatusSnapshot capturePlayerStatus(

@@ -7,6 +7,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.Objects;
@@ -40,6 +41,7 @@ final class ClientInputActuator {
 
         if (intent.targetYaw() != null && Float.isFinite(intent.targetYaw())) {
             player.setYRot(intent.targetYaw());
+            player.setYHeadRot(intent.targetYaw());
         }
         if (intent.targetPitch() != null && Float.isFinite(intent.targetPitch())) {
             player.setXRot(Math.max(-90.0f, Math.min(90.0f, intent.targetPitch())));
@@ -77,6 +79,7 @@ final class ClientInputActuator {
                         mc.gameMode.stopDestroyBlock();
                     }
                     mc.gameMode.startDestroyBlock(pos, face);
+                    player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
                     breakingPos = pos;
                     breakingTicks = 1L;
                 } else {
