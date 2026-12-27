@@ -25,6 +25,7 @@ out/
 
 # Minecraft / Fabric dev runtime
 run/
+saves/
 .minecraft/
 logs/
 crash-reports/
@@ -36,6 +37,7 @@ Thumbs.db
 # Local agent memory & runtime data
 /.aif/
 *.spatial.json.gz
+*.build.json.gz
 /mine3d/
 
 
