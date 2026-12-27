@@ -12,11 +12,13 @@ import dev.mine3d.spatial.EgoView;
 import dev.mine3d.spatial.EntitySighting;
 import dev.mine3d.spatial.EphemeralEventBuffer;
 import dev.mine3d.spatial.Facing;
+import dev.mine3d.spatial.FeatureTag;
 import dev.mine3d.spatial.HazardKind;
 import dev.mine3d.spatial.HazardMarker;
 import dev.mine3d.spatial.InnerShell;
 import dev.mine3d.spatial.InteractableKind;
 import dev.mine3d.spatial.InteractableRecord;
+import dev.mine3d.spatial.Landmark;
 import dev.mine3d.spatial.SalienceAlert;
 import dev.mine3d.spatial.SectionBlock;
 import dev.mine3d.spatial.SectionCompressor;
@@ -42,6 +44,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -50,6 +53,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -64,6 +69,8 @@ public final class SpatialCapturePipeline {
     private static final int INNER_RADIUS_SQ = INNER_RADIUS * INNER_RADIUS;
     private static final int MID_RADIUS = 20;
     private static final int MID_RADIUS_SQ = MID_RADIUS * MID_RADIUS;
+    private static final int DIRTY_RADIUS = 64;
+    private static final int DIRTY_RADIUS_SQ = DIRTY_RADIUS * DIRTY_RADIUS;
     private static final int ENTITY_RADIUS_SQ = 32 * 32;
     private static final long ENTITY_TTL_TICKS = 200L;
     private static final int MAX_DROP_DEPTH = 8;
@@ -79,6 +86,9 @@ public final class SpatialCapturePipeline {
     private final BlockClassifier classifier = new BlockClassifier();
 
     private final ArrayBlockingQueue<WorkerTask> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+    private final ConcurrentLinkedQueue<CellKey> dirtySections = new ConcurrentLinkedQueue<>();
+    private final Set<CellKey> dirtySectionSet = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<CellKey, Set<FeatureTag>> persistentCellTags = new ConcurrentHashMap<>();
     private final AtomicReference<EgoView> latestEgoView = new AtomicReference<>();
     private final AtomicReference<PlayerStatusSnapshot> latestStatus = new AtomicReference<>();
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -138,9 +148,55 @@ public final class SpatialCapturePipeline {
 
     public void resetForWorld() {
         queue.clear();
+        dirtySections.clear();
+        dirtySectionSet.clear();
+        persistentCellTags.clear();
         latestEgoView.set(null);
         latestStatus.set(null);
         scanCursor = 0;
+    }
+
+    public void markSectionsDirty(Collection<CellKey> keys) {
+        Objects.requireNonNull(keys, "keys");
+        for (CellKey key : keys) {
+            if (key != null && dirtySectionSet.add(key)) {
+                dirtySections.offer(key);
+            }
+        }
+    }
+
+    public void applyBuildTag(
+        DimensionId dimension,
+        String blueprintId,
+        BlockPos3i anchor,
+        Set<CellKey> affectedCells,
+        boolean isUndo
+    ) {
+        Objects.requireNonNull(dimension, "dimension");
+        Objects.requireNonNull(blueprintId, "blueprintId");
+        Objects.requireNonNull(anchor, "anchor");
+        Objects.requireNonNull(affectedCells, "affectedCells");
+
+        FeatureTag tag = new FeatureTag("player_build:" + blueprintId);
+        if (isUndo) {
+            store.removeLandmark(tag.value());
+            for (CellKey key : affectedCells) {
+                persistentCellTags.computeIfPresent(key, (k, existing) -> {
+                    existing.remove(tag);
+                    return existing.isEmpty() ? null : existing;
+                });
+            }
+        } else {
+            store.tagLandmark(new Landmark(tag.value(), dimension, anchor, "creative build"));
+            for (CellKey key : affectedCells) {
+                persistentCellTags.compute(key, (k, existing) -> {
+                    Set<FeatureTag> tags = existing == null ? ConcurrentHashMap.newKeySet() : existing;
+                    tags.add(tag);
+                    return tags;
+                });
+            }
+        }
+        markSectionsDirty(affectedCells);
     }
 
     public void drainAndReset(long timeoutMs) {
@@ -369,6 +425,64 @@ public final class SpatialCapturePipeline {
 
         Map<CellKey, Map<String, EntitySighting>> entitiesByCell = null;
 
+        while (scanned < maxSections && System.nanoTime() < deadline) {
+            CellKey key = dirtySections.poll();
+            if (key == null) {
+                break;
+            }
+            dirtySectionSet.remove(key);
+            if (!key.dimension().equals(dimension) || !overlapsRadius(key, agentPos, DIRTY_RADIUS_SQ)) {
+                continue;
+            }
+            int sectionIndex = level.getSectionIndexFromSectionY(key.cy());
+            if (sectionIndex < 0) {
+                continue;
+            }
+            LevelChunk chunk = chunkSource.getChunk(key.cx(), key.cz(), ChunkStatus.FULL, false);
+            if (chunk == null) {
+                continue;
+            }
+            LevelChunkSection[] sections = chunk.getSections();
+            if (sectionIndex >= sections.length) {
+                continue;
+            }
+            LevelChunkSection section = sections[sectionIndex];
+            if (section == null) {
+                continue;
+            }
+            if (entitiesByCell == null) {
+                entitiesByCell = groupEntitiesByCell(dimension, nearbyEntities);
+            }
+            SectionCaptureTask task;
+            if (section.hasOnlyAir()) {
+                task = new SectionCaptureTask(
+                    key,
+                    new SectionBlock[SECTION_VOLUME],
+                    Map.of(),
+                    Map.of(),
+                    entitiesByCell.getOrDefault(key, Map.of()),
+                    tick
+                );
+            } else {
+                task = snapshotSection(
+                    level,
+                    section,
+                    key,
+                    entitiesByCell.getOrDefault(key, Map.of()),
+                    tick,
+                    deadline
+                );
+            }
+            if (task == null) {
+                if (dirtySectionSet.add(key)) {
+                    dirtySections.offer(key);
+                }
+                return;
+            }
+            enqueueDropOldest(task);
+            scanned++;
+        }
+
         for (int attempt = 0; attempt < offsetCount && scanned < maxSections; attempt++) {
             if (System.nanoTime() >= deadline) {
                 break;
@@ -540,12 +654,14 @@ public final class SpatialCapturePipeline {
             }
         }
 
+        Set<FeatureTag> rawTags = persistentCellTags.get(task.key());
+        Set<FeatureTag> callerTags = rawTags == null ? Set.of() : Set.copyOf(rawTags);
         SectionBlock[] blocks = task.blocks();
         SpatialCell cell = SectionCompressor.compress(
             task.key(),
             (lx, ly, lz) -> blocks[(ly << 8) | (lz << 4) | lx],
             null,
-            Set.of(),
+            callerTags,
             mergedInteractables,
             task.hazards(),
             task.entities(),
@@ -677,6 +793,22 @@ public final class SpatialCapturePipeline {
     }
 
     private static boolean overlapsMidShell(CellKey key, BlockPos3i center) {
+        if (!overlapsRadius(key, center, MID_RADIUS_SQ)) {
+            return false;
+        }
+        int minX = key.cx() * SECTION_SIZE;
+        int maxX = minX + SECTION_SIZE - 1;
+        int minY = key.cy() * SECTION_SIZE;
+        int maxY = minY + SECTION_SIZE - 1;
+        int minZ = key.cz() * SECTION_SIZE;
+        int maxZ = minZ + SECTION_SIZE - 1;
+        long dxMax = Math.max(Math.abs((long) center.x() - minX), Math.abs((long) center.x() - maxX));
+        long dyMax = Math.max(Math.abs((long) center.y() - minY), Math.abs((long) center.y() - maxY));
+        long dzMax = Math.max(Math.abs((long) center.z() - minZ), Math.abs((long) center.z() - maxZ));
+        return (dxMax * dxMax + dyMax * dyMax + dzMax * dzMax) > INNER_RADIUS_SQ;
+    }
+
+    private static boolean overlapsRadius(CellKey key, BlockPos3i center, long radiusSq) {
         int minX = key.cx() * SECTION_SIZE;
         int maxX = minX + SECTION_SIZE - 1;
         int minY = key.cy() * SECTION_SIZE;
@@ -687,14 +819,7 @@ public final class SpatialCapturePipeline {
         long dxMin = axisGap(center.x(), minX, maxX);
         long dyMin = axisGap(center.y(), minY, maxY);
         long dzMin = axisGap(center.z(), minZ, maxZ);
-        long minDistSq = dxMin * dxMin + dyMin * dyMin + dzMin * dzMin;
-        if (minDistSq > MID_RADIUS_SQ) {
-            return false;
-        }
-        long dxMax = Math.max(Math.abs((long) center.x() - minX), Math.abs((long) center.x() - maxX));
-        long dyMax = Math.max(Math.abs((long) center.y() - minY), Math.abs((long) center.y() - maxY));
-        long dzMax = Math.max(Math.abs((long) center.z() - minZ), Math.abs((long) center.z() - maxZ));
-        return (dxMax * dxMax + dyMax * dyMax + dzMax * dzMax) > INNER_RADIUS_SQ;
+        return (dxMin * dxMin + dyMin * dyMin + dzMin * dzMin) <= radiusSq;
     }
 
     private static long axisGap(long value, long min, long max) {

@@ -12,12 +12,14 @@ import dev.mine3d.body.BodyTickContext;
 import dev.mine3d.body.BodyTickResult;
 import dev.mine3d.body.Goal;
 import dev.mine3d.body.HazardProbe;
+import dev.mine3d.bridge.mcp.BlueprintStore;
 import dev.mine3d.bridge.mcp.CoreMcpTools;
 import dev.mine3d.bridge.mcp.EmbeddedMcpServer;
 import dev.mine3d.bridge.mcp.McpServerConfig;
 import dev.mine3d.bridge.mcp.McpSessionListener;
 import dev.mine3d.bridge.mcp.SseEventHub;
 import dev.mine3d.bridge.runtime.BodyStatusSnapshot;
+import dev.mine3d.bridge.runtime.BuildProgressSnapshot;
 import dev.mine3d.bridge.runtime.LidarRequest;
 import dev.mine3d.bridge.runtime.LidarResult;
 import dev.mine3d.bridge.runtime.Mine3DWorldBridge;
@@ -25,6 +27,9 @@ import dev.mine3d.bridge.runtime.PlayerStatusSnapshot;
 import dev.mine3d.bridge.runtime.SessionFocusController;
 import dev.mine3d.bridge.spi.AddonRegistry;
 import dev.mine3d.bridge.spi.ToolResult;
+import dev.mine3d.builder.Blueprint;
+import dev.mine3d.builder.CreativeBatchPlanner;
+import dev.mine3d.builder.CreativePlan;
 import dev.mine3d.spatial.BlockPos3i;
 import dev.mine3d.spatial.DimensionId;
 import dev.mine3d.spatial.EgoView;
@@ -54,6 +59,9 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -63,6 +71,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.HitResult;
@@ -81,6 +90,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -106,6 +116,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private final EphemeralEventBuffer eventBuffer = new EphemeralEventBuffer(EVENT_BUFFER_CAPACITY);
     private final SseEventHub sseHub = new SseEventHub(SSE_QUEUE_CAPACITY);
     private final AddonRegistry addonRegistry = new AddonRegistry();
+    private final BlueprintStore blueprintStore = new BlueprintStore();
     private final ClientCommandQueue commandQueue = new ClientCommandQueue();
     private final AutonomousBodyController bodyController = new AutonomousBodyController();
     private final ClientInputActuator actuator = new ClientInputActuator();
@@ -164,7 +175,21 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         capturePipeline.start();
         containerTracker = new ContainerSyncTracker(capturePipeline);
 
-        CoreMcpTools.register(addonRegistry, this, mcpConfig);
+        CreativeBuildExecutor.INSTANCE.setCompletionListener(
+            (jobId, blueprintId, dimension, anchor, affectedCells, isUndo) -> mc.execute(() -> {
+                if (!worldReady.get() || mc.level == null) {
+                    return;
+                }
+                capturePipeline.applyBuildTag(dimension, blueprintId, anchor, affectedCells, isUndo);
+                String summary = (isUndo ? "Undid creative build " : "Completed creative build ")
+                    + blueprintId + " (" + jobId + ")";
+                WorldEvent.ChatMessage event = new WorldEvent.ChatMessage("mine3d", summary, mc.level.getGameTime());
+                eventBuffer.push(event);
+                sseHub.publish(event);
+            })
+        );
+
+        CoreMcpTools.register(addonRegistry, this, mcpConfig, blueprintStore);
 
         McpSessionListener sessionListener = new McpSessionListener() {
             @Override
@@ -243,6 +268,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
 
     private void handleDisconnect(Minecraft mc) {
         worldReady.set(false);
+        CreativeBuildExecutor.INSTANCE.clearForDisconnect();
         resetBodyState(mc);
         commandQueue.failAllPending("Disconnected from world");
         if (focusController != null) {
@@ -266,6 +292,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     }
 
     private void handleClientStopping(Minecraft mc) {
+        CreativeBuildExecutor.INSTANCE.setCompletionListener(null);
         handleDisconnect(mc);
         if (focusController != null) {
             focusController.onAllSessionsEndedOrDisconnect();
@@ -610,6 +637,129 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     @Override
     public BodyStatusSnapshot bodyStatus() {
         return latestBodyStatus;
+    }
+
+    @Override
+    public ToolResult executeCreativeBlueprint(Blueprint blueprint, BlockPos3i anchor) {
+        Objects.requireNonNull(blueprint, "blueprint");
+        Objects.requireNonNull(anchor, "anchor");
+        return runWithCreativeAuthority("Creative build", (integrated, serverLevel) -> {
+            DimensionId dimension = new DimensionId(serverLevel.dimension().identifier().toString());
+            CreativePlan plan = CreativeBatchPlanner.plan(blueprint, dimension, anchor);
+            return CreativeBuildExecutor.INSTANCE.submitPlan(integrated, serverLevel, plan);
+        });
+    }
+
+    @Override
+    public ToolResult undoLastCreativeBuild() {
+        return runWithCreativeAuthority(
+            "Creative undo",
+            (integrated, serverLevel) -> CreativeBuildExecutor.INSTANCE.submitUndo(integrated)
+        );
+    }
+
+    @Override
+    public BuildProgressSnapshot buildProgress() {
+        return CreativeBuildExecutor.INSTANCE.progress();
+    }
+
+    @Override
+    public Path schematicsDirectory() {
+        return FabricLoader.getInstance().getGameDir().resolve("mine3d").resolve("schematics");
+    }
+
+    private ToolResult runWithCreativeAuthority(String label, CreativeAuthorityAction action) {
+        if (!worldReady.get()) {
+            return ToolResult.failure("World is not ready", "WORLD_NOT_READY");
+        }
+        Minecraft mc = Minecraft.getInstance();
+        long timeoutMs = config != null ? config.commandTimeoutMs() : DISCONNECT_DRAIN_TIMEOUT_MS;
+        AuthorityTarget target;
+        try {
+            target = resolveAuthorityTarget(mc, timeoutMs);
+        } catch (TimeoutException e) {
+            return ToolResult.failure(label + " timed out", "TIMEOUT");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ToolResult.failure(label + " interrupted", "INTERRUPTED");
+        } catch (ExecutionException e) {
+            return ToolResult.failure(label + " failed: " + e.getCause().getMessage(), "CREATIVE_FAILED");
+        }
+
+        if (target == null) {
+            return ToolResult.failure("World is not ready", "WORLD_NOT_READY");
+        }
+        if (target.server() == null) {
+            return ToolResult.failure(
+                "Creative instant builds require integrated server authority",
+                "CREATIVE_AUTHORITY_UNAVAILABLE"
+            );
+        }
+
+        IntegratedServer integrated = target.server();
+        if (integrated.isSameThread()) {
+            return invokeWithServerAuthority(integrated, target.dimensionKey(), target.playerId(), action);
+        }
+        try {
+            return integrated.submit(() ->
+                invokeWithServerAuthority(integrated, target.dimensionKey(), target.playerId(), action)
+            ).get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            return ToolResult.failure(label + " timed out", "TIMEOUT");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ToolResult.failure(label + " interrupted", "INTERRUPTED");
+        } catch (ExecutionException e) {
+            return ToolResult.failure(label + " failed: " + e.getCause().getMessage(), "CREATIVE_FAILED");
+        }
+    }
+
+    private AuthorityTarget resolveAuthorityTarget(Minecraft mc, long timeoutMs)
+        throws ExecutionException, InterruptedException, TimeoutException {
+        if (mc.isSameThread()) {
+            return readAuthorityTarget(mc);
+        }
+        CompletableFuture<AuthorityTarget> future = new CompletableFuture<>();
+        mc.execute(() -> {
+            try {
+                future.complete(readAuthorityTarget(mc));
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+            }
+        });
+        return future.get(timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    private AuthorityTarget readAuthorityTarget(Minecraft mc) {
+        if (!worldReady.get() || mc.level == null || mc.player == null) {
+            return null;
+        }
+        return new AuthorityTarget(mc.getSingleplayerServer(), mc.level.dimension(), mc.player.getUUID());
+    }
+
+    private static ToolResult invokeWithServerAuthority(
+        IntegratedServer integrated,
+        ResourceKey<Level> dimensionKey,
+        UUID playerId,
+        CreativeAuthorityAction action
+    ) {
+        ServerLevel serverLevel = integrated.getLevel(dimensionKey);
+        if (serverLevel == null) {
+            return ToolResult.failure("Target server dimension is unavailable", "DIMENSION_NOT_LOADED");
+        }
+        ServerPlayer serverPlayer = integrated.getPlayerList().getPlayer(playerId);
+        if (serverPlayer == null || !serverPlayer.isCreative()) {
+            return ToolResult.failure("Creative mode permission required", "PERMISSION_DENIED");
+        }
+        return action.execute(integrated, serverLevel);
+    }
+
+    @FunctionalInterface
+    private interface CreativeAuthorityAction {
+        ToolResult execute(IntegratedServer integrated, ServerLevel serverLevel);
+    }
+
+    private record AuthorityTarget(IntegratedServer server, ResourceKey<Level> dimensionKey, UUID playerId) {
     }
 
     private BodyStatusSnapshot applyGoalOnClientThread(Minecraft mc, Goal goal, boolean idleGuard) {
