@@ -9,6 +9,7 @@ import dev.mine3d.body.NativeAStarPathfinder;
 import dev.mine3d.body.PathResult;
 import dev.mine3d.body.PathingConstraints;
 import dev.mine3d.body.SmoothLookController;
+import dev.mine3d.body.StandTileSelector;
 import dev.mine3d.body.StuckWatchdog;
 import dev.mine3d.body.WalkabilityGrid;
 import dev.mine3d.bridge.mcp.SseEventHub;
@@ -73,6 +74,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 public final class SurvivalBuildExecutor {
     public static final int MAX_PLACEMENT_RETRIES = 3;
@@ -101,6 +103,10 @@ public final class SurvivalBuildExecutor {
     private static final int MAX_STUCK_REPLANS = 3;
     private static final int MAX_BREAK_TICKS = 400;
     private static final int MAX_STAND_CANDIDATE_PROBES = 32;
+    private static final int MAX_DYNAMIC_SCAFFOLD_HEIGHT = 16;
+    private static final int MAX_ELEVATION_STAIR_HEIGHT = 4;
+    private static final int MAX_SCAFFOLD_ATTEMPTS = 3;
+    private static final int MAX_SCAFFOLD_TARGET_TICKS = 100;
 
     private final SurvivalBuildStore store;
     private final SpatialCapturePipeline capturePipeline;
@@ -141,12 +147,18 @@ public final class SurvivalBuildExecutor {
     private int pathIndex;
     private BlockPos3i navGoal;
     private int stuckReplans;
+    private int arrivedIdleTicks;
     private int nudgeToggle;
 
     private boolean awaitingVerify;
     private int verifyWaitTicks;
     private BlockPos3i activeScaffoldTarget;
     private ScaffoldSupport activeScaffoldSupport;
+    private int scaffoldTargetTicks;
+    private final Map<BlockPos3i, Integer> scaffoldAttempts = new HashMap<>();
+    private final List<BlockPos3i> activeElevationPlan = new ArrayList<>();
+    private int activeElevationStep = -1;
+    private SupportChoice activeBuildSupportOverride;
     private boolean wrongBlockBreakPending;
     private int yawAlignAttemptedStep = -1;
     private boolean breakingActive;
@@ -459,9 +471,15 @@ public final class SurvivalBuildExecutor {
         MaterialManifest.DeficitReport invReport = new MaterialManifest(remaining).computeDeficits(inventoryCounts, List.of());
         Map<String, Integer> missingFromInv = new TreeMap<>(invReport.missing());
 
+        if (activeElevationStep != stepCursor) {
+            clearElevationPlan();
+        }
         Map<String, Integer> targetCounts = new TreeMap<>(remaining);
         PlacementStep nextStep = steps.get(stepCursor);
-        BlockPos3i nextScaffold = findNextScaffoldNeeded(level, nextStep);
+        BlockPos3i nextScaffold = nextPendingElevationScaffold(level);
+        if (nextScaffold == null) {
+            nextScaffold = findNextScaffoldNeeded(level, nextStep);
+        }
         if (nextScaffold != null) {
             int availableScaffolds = countAvailableScaffoldBlocks(inventoryCounts, remaining);
             if (availableScaffolds <= 0) {
@@ -553,7 +571,7 @@ public final class SurvivalBuildExecutor {
             return Optional.of(BodyIntent.IDLE);
         }
 
-        BlockPos3i playerPos = BlockClassifier.toBlockPos3i(player.blockPosition());
+        BlockPos3i playerPos = resolveStandingTile(player, walkabilityGrid);
         if (restockInteractSent) {
             containerWaitTicks++;
             if (containerWaitTicks > CONTAINER_OPEN_TIMEOUT_TICKS) {
@@ -608,8 +626,33 @@ public final class SurvivalBuildExecutor {
         }
 
         double dist = player.getEyePosition().distanceTo(centerOf(restockContainerPos));
-        if (dist > CONTAINER_REACH_DIST) {
-            Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, restockContainerPos, Set.of(restockContainerPos), CONTAINER_REACH_DIST);
+        Vec3 restockCenter = centerOf(restockContainerPos);
+        LineOfSightChecker.RayCheck restockLos = LineOfSightChecker.checkTarget(
+            level,
+            player,
+            player.getEyePosition(),
+            restockContainerPos,
+            restockCenter
+        );
+        if (dist > CONTAINER_REACH_DIST || !restockLos.clear()) {
+            aimGate.reset();
+            Predicate<BlockPos3i> losPred = c -> LineOfSightChecker.checkTarget(
+                level,
+                player,
+                LineOfSightChecker.eyePosForCandidate(c, false),
+                restockContainerPos,
+                restockCenter
+            ).clear();
+            Optional<BodyIntent> move = navigateToReach(
+                player,
+                walkabilityGrid,
+                restockContainerPos,
+                Set.of(restockContainerPos),
+                CONTAINER_REACH_DIST,
+                null,
+                restockCenter,
+                losPred
+            );
             if (move.isEmpty()) {
                 triedContainers.add(restockContainerPos);
                 restockContainerPos = null;
@@ -623,7 +666,7 @@ public final class SurvivalBuildExecutor {
         }
 
         clearPath();
-        Direction face = selectFaceTowardPlayer(player, restockContainerPos);
+        Direction face = selectVisibleFace(level, player, restockContainerPos);
         Vec3 hitVec = computeClickVec(restockContainerPos, face, 0.5);
         float[] targetAngles = anglesToward(player, hitVec);
         AimDecision aim = aimGate.update(
@@ -640,10 +683,22 @@ public final class SurvivalBuildExecutor {
         }
 
         if (mc.gameMode != null) {
+            boolean containerSolid = LineOfSightChecker.isSolidSupport(level, restockContainerPos);
+            LineOfSightChecker.RayCheck liveLos = LineOfSightChecker.checkTarget(
+                level,
+                player,
+                player.getEyePosition(),
+                restockContainerPos,
+                restockCenter
+            );
+            if (!containerSolid || !liveLos.clear()) {
+                aimGate.reset();
+                return Optional.of(BodyIntent.IDLE);
+            }
             if (containerTracker != null) {
                 containerTracker.recordInteraction(restockContainerPos, restockContainerKind, restockContainerBlockId);
             }
-            logAimAudit("restock_open", restockContainerPos, aim, player);
+            logAimAudit("restock_open", restockContainerPos, aim, player, level, restockContainerPos, containerSolid, liveLos);
             BlockPos mcPos = new BlockPos(restockContainerPos.x(), restockContainerPos.y(), restockContainerPos.z());
             mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, new BlockHitResult(hitVec, face, mcPos, false));
             player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
@@ -670,7 +725,7 @@ public final class SurvivalBuildExecutor {
             verifyWaitTicks++;
             ScaffoldSupport verifySupport = activeScaffoldSupport != null
                 ? activeScaffoldSupport
-                : findScaffoldSupport(level, activeScaffoldTarget);
+                : findScaffoldSupport(level, player, activeScaffoldTarget);
             boolean sneakVerify = verifySupport != null && isInteractableAt(level, verifySupport.pos());
             Vec3 verifyHit = verifySupport != null ? scaffoldHitVec(verifySupport) : centerOf(activeScaffoldTarget);
             float[] verifyAngles = anglesToward(player, verifyHit);
@@ -717,6 +772,20 @@ public final class SurvivalBuildExecutor {
             return Optional.of(BodyIntent.IDLE);
         }
 
+        scaffoldTargetTicks++;
+        if (scaffoldTargetTicks > MAX_SCAFFOLD_TARGET_TICKS) {
+            if (scaffoldAttempts.merge(activeScaffoldTarget, 1, Integer::sum) >= MAX_SCAFFOLD_ATTEMPTS) {
+                scaffoldTargets.remove(activeScaffoldTarget);
+                if (activeElevationPlan.contains(activeScaffoldTarget)) {
+                    clearElevationPlan();
+                }
+            }
+            activeScaffoldTarget = null;
+            phase = SurvivalBuildPhase.PLANNING;
+            resetSubState();
+            return Optional.of(BodyIntent.IDLE);
+        }
+
         String scaffoldItem = pickScaffoldItemInInventory(player);
         if (scaffoldItem == null) {
             activeScaffoldTarget = null;
@@ -726,25 +795,55 @@ public final class SurvivalBuildExecutor {
         }
 
         if (playerIntersects(player, activeScaffoldTarget)) {
-            Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, activeScaffoldTarget, Set.of(activeScaffoldTarget), STAND_REACH_DIST);
+            BlockPos3i playerTile = resolveStandingTile(player, walkabilityGrid);
+            BlockPos3i belowPlayer = playerTile.add(0, -1, 0);
+            ScaffoldSupport scSupport = findScaffoldSupport(level, player, activeScaffoldTarget);
+            Predicate<BlockPos3i> scLos = scSupport == null
+                ? c -> true
+                : c -> LineOfSightChecker.checkPlacement(
+                    level,
+                    player,
+                    LineOfSightChecker.eyePosForCandidate(c, isInteractableAt(level, scSupport.pos())),
+                    scSupport.pos(),
+                    toMcDirection(scSupport.face()),
+                    scaffoldHitVec(scSupport)
+                ).clear();
+            Optional<BodyIntent> move = navigateToReach(
+                player,
+                walkabilityGrid,
+                activeScaffoldTarget,
+                Set.of(activeScaffoldTarget),
+                STAND_REACH_DIST,
+                null,
+                centerOf(activeScaffoldTarget),
+                scLos
+            );
             if (move.isPresent()) {
                 return move;
             }
-            if (activeScaffoldTarget.equals(BlockClassifier.toBlockPos3i(player.blockPosition()))) {
-                float pitch = SmoothLookController.stepPitch(player.getXRot(), 90.0f, aimConfig.maxLookStepDegrees());
-                int slot = ensureItemInHotbar(mc, player, scaffoldItem);
-                return Optional.of(new BodyIntent(false, false, false, false, true, false, false, false, slot >= 0 ? slot : null, null, player.getYRot(), pitch, false));
+            if (scaffoldAttempts.merge(activeScaffoldTarget, 1, Integer::sum) >= MAX_SCAFFOLD_ATTEMPTS) {
+                scaffoldTargets.remove(activeScaffoldTarget);
+                if (activeElevationPlan.contains(activeScaffoldTarget)) {
+                    clearElevationPlan();
+                }
             }
+            activeScaffoldTarget = null;
+            phase = SurvivalBuildPhase.PLANNING;
+            resetSubState();
+            return Optional.of(BodyIntent.IDLE);
         }
 
-        ScaffoldSupport support = findScaffoldSupport(level, activeScaffoldTarget);
-        if (support == null) {
+        ScaffoldSupport support = findScaffoldSupport(level, player, activeScaffoldTarget);
+        if (support == null || !LineOfSightChecker.isSolidSupport(level, support.pos())) {
             BlockPos3i below = activeScaffoldTarget.add(0, -1, 0);
-            if (scaffoldTargets.contains(below) && !isSolidAt(level, below)) {
+            if (scaffoldTargets.contains(below) && !LineOfSightChecker.isSolidSupport(level, below)) {
                 activeScaffoldTarget = below;
                 activeScaffoldSupport = null;
                 aimGate.reset();
                 return Optional.of(BodyIntent.IDLE);
+            }
+            if (activeElevationPlan.contains(activeScaffoldTarget)) {
+                clearElevationPlan();
             }
             activeScaffoldTarget = null;
             phase = SurvivalBuildPhase.PLANNING;
@@ -753,10 +852,88 @@ public final class SurvivalBuildExecutor {
         }
 
         Vec3 hitVec = scaffoldHitVec(support);
-        if (player.getEyePosition().distanceTo(hitVec) > MAX_REACH_DIST) {
-            Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, activeScaffoldTarget, Set.of(activeScaffoldTarget), STAND_REACH_DIST);
+        Direction mcFace = toMcDirection(support.face());
+        boolean sneakForSupport = isInteractableAt(level, support.pos());
+        LineOfSightChecker.RayCheck los = LineOfSightChecker.checkPlacement(
+            level,
+            player,
+            player.getEyePosition(),
+            support.pos(),
+            mcFace,
+            hitVec
+        );
+        if (player.getEyePosition().distanceTo(hitVec) > MAX_REACH_DIST || !los.clear()) {
+            aimGate.reset();
+            Predicate<BlockPos3i> losPred = c -> LineOfSightChecker.checkPlacement(
+                level,
+                player,
+                LineOfSightChecker.eyePosForCandidate(c, sneakForSupport),
+                support.pos(),
+                mcFace,
+                hitVec
+            ).clear();
+            Optional<BodyIntent> move = navigateToReach(
+                player,
+                walkabilityGrid,
+                activeScaffoldTarget,
+                Set.of(activeScaffoldTarget),
+                STAND_REACH_DIST,
+                null,
+                hitVec,
+                losPred
+            );
             if (move.isPresent()) {
                 return move;
+            }
+            BlockPos3i elevationScaffold = queueElevationStandScaffold(
+                level,
+                player,
+                walkabilityGrid,
+                activeScaffoldTarget,
+                Set.of(activeScaffoldTarget),
+                support.pos(),
+                mcFace,
+                hitVec,
+                true,
+                los.clear(),
+                null,
+                false
+            );
+            if (elevationScaffold != null) {
+                activeScaffoldTarget = elevationScaffold;
+                activeScaffoldSupport = null;
+                aimGate.reset();
+                return Optional.of(BodyIntent.IDLE);
+            }
+            ScaffoldSupport alt = findReachableVisibleScaffoldSupport(level, player, walkabilityGrid, activeScaffoldTarget);
+            if (alt != null && !alt.equals(support)) {
+                activeScaffoldSupport = alt;
+                Vec3 altHit = scaffoldHitVec(alt);
+                Direction altFace = toMcDirection(alt.face());
+                boolean altSneak = isInteractableAt(level, alt.pos());
+                return navigateToReach(
+                    player,
+                    walkabilityGrid,
+                    activeScaffoldTarget,
+                    Set.of(activeScaffoldTarget),
+                    STAND_REACH_DIST,
+                    null,
+                    altHit,
+                    c -> LineOfSightChecker.checkPlacement(
+                        level,
+                        player,
+                        LineOfSightChecker.eyePosForCandidate(c, altSneak),
+                        alt.pos(),
+                        altFace,
+                        altHit
+                    ).clear()
+                );
+            }
+            if (scaffoldAttempts.merge(activeScaffoldTarget, 1, Integer::sum) >= MAX_SCAFFOLD_ATTEMPTS) {
+                scaffoldTargets.remove(activeScaffoldTarget);
+                if (activeElevationPlan.contains(activeScaffoldTarget)) {
+                    clearElevationPlan();
+                }
             }
             activeScaffoldTarget = null;
             phase = SurvivalBuildPhase.PLANNING;
@@ -773,7 +950,6 @@ public final class SurvivalBuildExecutor {
         }
 
         clearPath();
-        boolean sneakForSupport = isInteractableAt(level, support.pos());
         float[] angles = anglesToward(player, hitVec);
         boolean readyToAct = !swapped && (!sneakForSupport || player.isShiftKeyDown());
         AimDecision aim = aimGate.update(
@@ -790,9 +966,21 @@ public final class SurvivalBuildExecutor {
         }
 
         if (mc.gameMode != null) {
-            logAimAudit("scaffold_place", activeScaffoldTarget, aim, player);
+            boolean supportSolidNow = LineOfSightChecker.isSolidSupport(level, support.pos());
+            LineOfSightChecker.RayCheck liveLos = LineOfSightChecker.checkPlacement(
+                level,
+                player,
+                player.getEyePosition(),
+                support.pos(),
+                mcFace,
+                hitVec
+            );
+            if (!supportSolidNow || !liveLos.clear()) {
+                aimGate.reset();
+                return Optional.of(BodyIntent.IDLE);
+            }
+            logAimAudit("scaffold_place", activeScaffoldTarget, aim, player, level, support.pos(), supportSolidNow, liveLos);
             BlockPos mcSupport = new BlockPos(support.pos().x(), support.pos().y(), support.pos().z());
-            Direction mcFace = toMcDirection(support.face());
             mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, new BlockHitResult(hitVec, mcFace, mcSupport, false));
             player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
             activeScaffoldSupport = support;
@@ -833,9 +1021,12 @@ public final class SurvivalBuildExecutor {
 
         if (awaitingVerify) {
             verifyWaitTicks++;
-            Vec3 verifyHit = computeClickVec(step.supportPos(), step.clickFace(), step.hitY());
+            SupportChoice verifySupport = activeBuildSupportOverride != null
+                ? activeBuildSupportOverride
+                : new SupportChoice(step.supportPos(), step.clickFace(), step.hitY());
+            Vec3 verifyHit = computeClickVec(verifySupport.supportPos(), verifySupport.clickFace(), verifySupport.hitY());
             float[] verifyAngles = anglesToward(player, verifyHit);
-            boolean sneakVerify = isInteractableAt(level, step.supportPos());
+            boolean sneakVerify = isInteractableAt(level, verifySupport.supportPos());
             AimDecision aim = aimGate.update(
                 buildAimKey(stepCursor, step.target()),
                 player.getYRot(),
@@ -851,6 +1042,7 @@ public final class SurvivalBuildExecutor {
                 }
                 awaitingVerify = false;
                 verifyWaitTicks = 0;
+                activeBuildSupportOverride = null;
                 aimGate.reset();
                 stepCursor++;
                 if (stepCursor % CHECKPOINT_INTERVAL_STEPS == 0) {
@@ -869,13 +1061,14 @@ public final class SurvivalBuildExecutor {
             }
             awaitingVerify = false;
             verifyWaitTicks = 0;
+            activeBuildSupportOverride = null;
             aimGate.reset();
             int attempts = retriesByStep.merge(stepCursor, 1, Integer::sum);
             if (SurvivalBuildPlanner.shouldRetry(retriesByStep, stepCursor, MAX_PLACEMENT_RETRIES)) {
                 BlockPos mcTarget = new BlockPos(step.target().x(), step.target().y(), step.target().z());
                 if (!level.getBlockState(mcTarget).isAir()) {
                     wrongBlockBreakPending = true;
-                    return beginBreakingBlock(mc, player, step.target());
+                    return beginBreakingBlock(mc, level, player, walkabilityGrid, step.target());
                 }
                 return Optional.of(BodyIntent.IDLE);
             }
@@ -887,9 +1080,46 @@ public final class SurvivalBuildExecutor {
             return Optional.of(BodyIntent.IDLE);
         }
 
-        if (step.requiresScaffold() && !isSolidAt(level, step.supportPos())) {
+        if (step.requiresScaffold()
+            && !LineOfSightChecker.isSolidSupport(level, step.supportPos())
+            && findNextScaffoldNeeded(level, step) != null) {
             phase = SurvivalBuildPhase.PLANNING;
             resetSubState();
+            return Optional.of(BodyIntent.IDLE);
+        }
+
+        Set<BlockPos3i> avoidSet = new HashSet<>(step.reservedPositions());
+        avoidSet.add(step.target());
+        boolean directional = isDirectionalStep(step);
+        SupportChoice activeSupport = activeBuildSupportOverride != null
+            ? activeBuildSupportOverride
+            : new SupportChoice(step.supportPos(), step.clickFace(), step.hitY());
+        if (!LineOfSightChecker.isSolidSupport(level, activeSupport.supportPos())) {
+            activeBuildSupportOverride = null;
+            aimGate.reset();
+            if (!directional) {
+                SupportChoice fallback = findFallbackSupport(level, player, walkabilityGrid, step.target(), avoidSet);
+                if (fallback != null) {
+                    activeBuildSupportOverride = fallback;
+                    return Optional.of(BodyIntent.IDLE);
+                }
+            }
+            BlockPos3i dynamicScaffold = queueDynamicScaffoldColumn(level, step.target().add(0, -1, 0));
+            if (dynamicScaffold != null) {
+                activeScaffoldTarget = dynamicScaffold;
+                phase = SurvivalBuildPhase.SCAFFOLDING;
+                resetSubState();
+                activeScaffoldTarget = dynamicScaffold;
+                return Optional.of(BodyIntent.IDLE);
+            }
+            int attempts = retriesByStep.merge(stepCursor, 1, Integer::sum);
+            if (!SurvivalBuildPlanner.shouldRetry(retriesByStep, stepCursor, MAX_PLACEMENT_RETRIES)) {
+                failedStepsCount = countExhaustedRetries();
+                lastError = "No solid support for " + step.target().toKeyString() + " after " + attempts + " attempts";
+                emitInterrupt(eventBuffer, sseHub, "AIR_PLACE_BLOCKED", step.target(), false, gameTime);
+                stepCursor++;
+                saveCheckpointQuietly();
+            }
             return Optional.of(BodyIntent.IDLE);
         }
 
@@ -902,67 +1132,185 @@ public final class SurvivalBuildExecutor {
             return Optional.of(BodyIntent.IDLE);
         }
 
-        Set<BlockPos3i> avoidSet = new HashSet<>(step.reservedPositions());
-        avoidSet.add(step.target());
         boolean intersects = playerIntersectsAny(player, avoidSet);
-        Vec3 hitVec = computeClickVec(step.supportPos(), step.clickFace(), step.hitY());
+        Vec3 hitVec = computeClickVec(activeSupport.supportPos(), activeSupport.clickFace(), activeSupport.hitY());
+        Direction mcFace = toMcDirection(activeSupport.clickFace());
+        boolean sneakForSupport = isInteractableAt(level, activeSupport.supportPos());
         double targetDist = player.getEyePosition().distanceTo(centerOf(step.target()));
         double hitDist = player.getEyePosition().distanceTo(hitVec);
-        boolean directional = isDirectionalStep(step);
         Float preferredYaw = directional ? step.yaw() : null;
         float[] angles = anglesToward(player, hitVec);
-        boolean outOfReach = intersects || targetDist > MAX_REACH_DIST || hitDist > MAX_REACH_DIST;
+        LineOfSightChecker.RayCheck los = LineOfSightChecker.checkPlacement(
+            level,
+            player,
+            player.getEyePosition(),
+            activeSupport.supportPos(),
+            mcFace,
+            hitVec
+        );
+        Predicate<BlockPos3i> losPred = c -> LineOfSightChecker.checkPlacement(
+            level,
+            player,
+            LineOfSightChecker.eyePosForCandidate(c, sneakForSupport),
+            activeSupport.supportPos(),
+            mcFace,
+            hitVec
+        ).clear();
+        boolean outOfReach = intersects || targetDist > MAX_REACH_DIST || hitDist > MAX_REACH_DIST || !los.clear();
 
         if (outOfReach) {
-            Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, step.target(), avoidSet, STAND_REACH_DIST, preferredYaw, hitVec);
+            aimGate.reset();
+            Optional<BodyIntent> move = navigateToReach(
+                player,
+                walkabilityGrid,
+                step.target(),
+                avoidSet,
+                STAND_REACH_DIST,
+                preferredYaw,
+                hitVec,
+                losPred
+            );
             if (move.isPresent()) {
                 return move;
             }
+            if (!directional) {
+                SupportChoice fallback = findFallbackSupport(level, player, walkabilityGrid, step.target(), avoidSet);
+                if (fallback != null && !fallback.equals(activeSupport)) {
+                    activeBuildSupportOverride = fallback;
+                    return Optional.of(BodyIntent.IDLE);
+                }
+            }
+            BlockPos3i elevationScaffold = queueElevationStandScaffold(
+                level,
+                player,
+                walkabilityGrid,
+                step.target(),
+                avoidSet,
+                activeSupport.supportPos(),
+                mcFace,
+                hitVec,
+                false,
+                los.clear(),
+                preferredYaw,
+                false
+            );
+            if (elevationScaffold != null) {
+                activeScaffoldTarget = elevationScaffold;
+                phase = SurvivalBuildPhase.SCAFFOLDING;
+                resetSubState();
+                activeScaffoldTarget = elevationScaffold;
+                return Optional.of(BodyIntent.IDLE);
+            }
+            LOGGER.info(
+                "BUILD_UNREACHABLE step={} target={} support={} face={} hit=({},{},{}) player=({},{},{}) playerTile={} losClear={} occ={}",
+                stepCursor,
+                step.target().toKeyString(),
+                activeSupport.supportPos().toKeyString(),
+                mcFace.getName(),
+                String.format(Locale.ROOT, "%.2f", hitVec.x),
+                String.format(Locale.ROOT, "%.2f", hitVec.y),
+                String.format(Locale.ROOT, "%.2f", hitVec.z),
+                String.format(Locale.ROOT, "%.2f", player.getX()),
+                String.format(Locale.ROOT, "%.2f", player.getY()),
+                String.format(Locale.ROOT, "%.2f", player.getZ()),
+                resolveStandingTile(player, walkabilityGrid).toKeyString(),
+                los.clear(),
+                los.occluderBlock()
+            );
             int attempts = retriesByStep.merge(stepCursor, 1, Integer::sum);
             if (!SurvivalBuildPlanner.shouldRetry(retriesByStep, stepCursor, MAX_PLACEMENT_RETRIES)) {
                 failedStepsCount = countExhaustedRetries();
                 lastError = "Target unreachable at " + step.target().toKeyString() + " after " + attempts + " attempts";
                 emitInterrupt(eventBuffer, sseHub, "PLACEMENT_RETRY_EXHAUSTED", step.target(), false, gameTime);
+                clearElevationPlan();
                 stepCursor++;
+                activeBuildSupportOverride = null;
                 saveCheckpointQuietly();
             }
             return Optional.of(BodyIntent.IDLE);
         }
 
         if (requiresFacingYaw(step) && yawDiffDegrees(angles[0], step.yaw()) > FACING_YAW_TOLERANCE) {
-            BlockPos3i playerPos = BlockClassifier.toBlockPos3i(player.blockPosition());
+            BlockPos3i playerPos = resolveStandingTile(player, walkabilityGrid);
             boolean movingForThisStep = !currentPath.isEmpty() && step.target().equals(navGoal);
             if (movingForThisStep) {
                 if (pathIndex >= currentPath.size() - 1 && playerPos.equals(currentPath.get(currentPath.size() - 1))) {
                     clearPath();
                     yawAlignAttemptedStep = stepCursor;
                 } else {
-                    Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, step.target(), avoidSet, STAND_REACH_DIST, preferredYaw, hitVec);
+                    Optional<BodyIntent> move = navigateToReach(
+                        player,
+                        walkabilityGrid,
+                        step.target(),
+                        avoidSet,
+                        STAND_REACH_DIST,
+                        preferredYaw,
+                        hitVec,
+                        losPred
+                    );
                     if (move.isPresent()) {
                         return move;
                     }
                     yawAlignAttemptedStep = stepCursor;
                 }
             } else if (yawAlignAttemptedStep != stepCursor) {
-                BlockPos3i aligned = findStandTile(walkabilityGrid, playerPos, step.target(), avoidSet, STAND_REACH_DIST, preferredYaw, hitVec);
+                BlockPos3i aligned = findStandTile(
+                    walkabilityGrid,
+                    playerPos,
+                    step.target(),
+                    avoidSet,
+                    STAND_REACH_DIST,
+                    preferredYaw,
+                    hitVec,
+                    losPred
+                );
                 if (aligned != null
                     && !aligned.equals(playerPos)
                     && yawDiffDegrees(yawFromTileToPoint(aligned, hitVec), step.yaw()) <= FACING_YAW_TOLERANCE) {
                     PathResult path = findPathWithWaterFallback(walkabilityGrid, playerPos, aligned, player.isInWater());
                     if (path instanceof PathResult.Found found && !found.path().isEmpty()) {
                         startPath(step.target(), found);
-                        Optional<BodyIntent> move = followCurrentPath(player, walkabilityGrid, step.target(), avoidSet, STAND_REACH_DIST, preferredYaw, hitVec);
+                        Optional<BodyIntent> move = followCurrentPath(
+                            player,
+                            walkabilityGrid,
+                            step.target(),
+                            avoidSet,
+                            STAND_REACH_DIST,
+                            preferredYaw,
+                            hitVec,
+                            losPred
+                        );
                         if (move.isPresent()) {
                             return move;
                         }
                     }
+                }
+                BlockPos3i alignedScaffold = queueElevationStandScaffold(
+                    level,
+                    player,
+                    walkabilityGrid,
+                    step.target(),
+                    avoidSet,
+                    activeSupport.supportPos(),
+                    mcFace,
+                    hitVec,
+                    false,
+                    los.clear(),
+                    preferredYaw,
+                    true
+                );
+                if (alignedScaffold != null) {
+                    activeScaffoldTarget = alignedScaffold;
+                    phase = SurvivalBuildPhase.SCAFFOLDING;
+                    resetSubState();
+                    activeScaffoldTarget = alignedScaffold;
+                    return Optional.of(BodyIntent.IDLE);
                 }
                 yawAlignAttemptedStep = stepCursor;
             }
         }
 
         clearPath();
-        boolean sneakForSupport = isInteractableAt(level, step.supportPos());
         boolean readyToAct = !swapped && (!sneakForSupport || player.isShiftKeyDown());
         AimDecision aim = aimGate.update(
             buildAimKey(stepCursor, step.target()),
@@ -978,9 +1326,21 @@ public final class SurvivalBuildExecutor {
         }
 
         if (mc.gameMode != null) {
-            logAimAudit("build_place", step.target(), aim, player);
-            BlockPos mcSupport = new BlockPos(step.supportPos().x(), step.supportPos().y(), step.supportPos().z());
-            Direction mcFace = toMcDirection(step.clickFace());
+            boolean supportSolidNow = LineOfSightChecker.isSolidSupport(level, activeSupport.supportPos());
+            LineOfSightChecker.RayCheck liveLos = LineOfSightChecker.checkPlacement(
+                level,
+                player,
+                player.getEyePosition(),
+                activeSupport.supportPos(),
+                mcFace,
+                hitVec
+            );
+            if (!supportSolidNow || !liveLos.clear()) {
+                aimGate.reset();
+                return Optional.of(BodyIntent.IDLE);
+            }
+            logAimAudit("build_place", step.target(), aim, player, level, activeSupport.supportPos(), supportSolidNow, liveLos);
+            BlockPos mcSupport = new BlockPos(activeSupport.supportPos().x(), activeSupport.supportPos().y(), activeSupport.supportPos().z());
             mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, new BlockHitResult(hitVec, mcFace, mcSupport, false));
             player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
             awaitingVerify = true;
@@ -1037,10 +1397,18 @@ public final class SurvivalBuildExecutor {
         }
 
         Vec3 targetCenter = centerOf(pos);
-        if (player.getEyePosition().distanceTo(targetCenter) > MAX_REACH_DIST) {
+        LineOfSightChecker.RayCheck los = LineOfSightChecker.checkTarget(level, player, player.getEyePosition(), pos, targetCenter);
+        if (player.getEyePosition().distanceTo(targetCenter) > MAX_REACH_DIST || !los.clear()) {
             stopActiveBreak(mc);
             aimGate.reset();
-            Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, pos, Set.of(pos), STAND_REACH_DIST);
+            Predicate<BlockPos3i> losPred = c -> LineOfSightChecker.checkTarget(
+                level,
+                player,
+                LineOfSightChecker.eyePosForCandidate(c, false),
+                pos,
+                targetCenter
+            ).clear();
+            Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, pos, Set.of(pos), STAND_REACH_DIST, null, targetCenter, losPred);
             if (move.isPresent()) {
                 return move;
             }
@@ -1053,12 +1421,17 @@ public final class SurvivalBuildExecutor {
 
         clearPath();
         float[] angles = anglesToward(player, targetCenter);
-        return continueBreakingBlock(mc, player, pos, angles[0], angles[1], "teardown_break");
+        return continueBreakingBlock(mc, level, player, pos, angles[0], angles[1], "teardown_break");
     }
 
-    private Optional<BodyIntent> beginBreakingBlock(Minecraft mc, LocalPlayer player, BlockPos3i target) {
-        float[] angles = anglesToward(player, centerOf(target));
-        return continueBreakingBlock(mc, player, target, angles[0], angles[1], "wrong_block_break");
+    private Optional<BodyIntent> beginBreakingBlock(
+        Minecraft mc,
+        ClientLevel level,
+        LocalPlayer player,
+        WalkabilityGrid walkabilityGrid,
+        BlockPos3i target
+    ) {
+        return continueBreakingWrongBlock(mc, player, level, target, walkabilityGrid);
     }
 
     private Optional<BodyIntent> continueBreakingWrongBlock(
@@ -1075,19 +1448,29 @@ public final class SurvivalBuildExecutor {
             aimGate.reset();
             return Optional.of(BodyIntent.IDLE);
         }
-        if (player.getEyePosition().distanceTo(centerOf(target)) > MAX_REACH_DIST) {
+        Vec3 targetCenter = centerOf(target);
+        LineOfSightChecker.RayCheck los = LineOfSightChecker.checkTarget(level, player, player.getEyePosition(), target, targetCenter);
+        if (player.getEyePosition().distanceTo(targetCenter) > MAX_REACH_DIST || !los.clear()) {
             stopActiveBreak(mc);
             aimGate.reset();
-            Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, target, Set.of(target), STAND_REACH_DIST);
+            Predicate<BlockPos3i> losPred = c -> LineOfSightChecker.checkTarget(
+                level,
+                player,
+                LineOfSightChecker.eyePosForCandidate(c, false),
+                target,
+                targetCenter
+            ).clear();
+            Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, target, Set.of(target), STAND_REACH_DIST, null, targetCenter, losPred);
             return move.isPresent() ? move : Optional.of(BodyIntent.IDLE);
         }
         clearPath();
-        float[] angles = anglesToward(player, centerOf(target));
-        return continueBreakingBlock(mc, player, target, angles[0], angles[1], "wrong_block_break");
+        float[] angles = anglesToward(player, targetCenter);
+        return continueBreakingBlock(mc, level, player, target, angles[0], angles[1], "wrong_block_break");
     }
 
     private Optional<BodyIntent> continueBreakingBlock(
         Minecraft mc,
+        ClientLevel level,
         LocalPlayer player,
         BlockPos3i target,
         float targetYaw,
@@ -1115,7 +1498,19 @@ public final class SurvivalBuildExecutor {
             if (!aim.shouldAct()) {
                 return Optional.of(aimIntent(aim.yaw(), aim.pitch(), null, false));
             }
-            logAimAudit(auditKind, target, aim, player);
+            LineOfSightChecker.RayCheck liveLos = LineOfSightChecker.checkTarget(
+                level,
+                player,
+                player.getEyePosition(),
+                target,
+                centerOf(target)
+            );
+            if (!liveLos.clear()) {
+                aimGate.reset();
+                return Optional.of(BodyIntent.IDLE);
+            }
+            boolean targetSolid = LineOfSightChecker.isSolidSupport(level, target);
+            logAimAudit(auditKind, target, aim, player, level, target, targetSolid, liveLos);
             mc.gameMode.startDestroyBlock(mcPos, face);
             player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
             breakingActive = true;
@@ -1191,23 +1586,14 @@ public final class SurvivalBuildExecutor {
         WalkabilityGrid grid,
         BlockPos3i target,
         Set<BlockPos3i> avoidStandingIn,
-        double maxReach
-    ) {
-        return navigateToReach(player, grid, target, avoidStandingIn, maxReach, null, centerOf(target));
-    }
-
-    private Optional<BodyIntent> navigateToReach(
-        LocalPlayer player,
-        WalkabilityGrid grid,
-        BlockPos3i target,
-        Set<BlockPos3i> avoidStandingIn,
         double maxReach,
         Float preferredYaw,
-        Vec3 aimPoint
+        Vec3 aimPoint,
+        Predicate<BlockPos3i> hasLineOfSight
     ) {
-        BlockPos3i playerPos = BlockClassifier.toBlockPos3i(player.blockPosition());
+        BlockPos3i playerPos = resolveStandingTile(player, grid);
         if (currentPath.isEmpty() || pathIndex >= currentPath.size() || !target.equals(navGoal)) {
-            BlockPos3i standTile = findStandTile(grid, playerPos, target, avoidStandingIn, maxReach, preferredYaw, aimPoint);
+            BlockPos3i standTile = findStandTile(grid, playerPos, target, avoidStandingIn, maxReach, preferredYaw, aimPoint, hasLineOfSight);
             if (standTile == null) {
                 return Optional.empty();
             }
@@ -1217,7 +1603,7 @@ public final class SurvivalBuildExecutor {
             }
             startPath(target, found);
         }
-        return followCurrentPath(player, grid, target, avoidStandingIn, maxReach, preferredYaw, aimPoint);
+        return followCurrentPath(player, grid, target, avoidStandingIn, maxReach, preferredYaw, aimPoint, hasLineOfSight);
     }
 
     private void startPath(BlockPos3i target, PathResult.Found found) {
@@ -1235,9 +1621,10 @@ public final class SurvivalBuildExecutor {
         Set<BlockPos3i> avoidStandingIn,
         double maxReach,
         Float preferredYaw,
-        Vec3 aimPoint
+        Vec3 aimPoint,
+        Predicate<BlockPos3i> hasLineOfSight
     ) {
-        BlockPos3i playerPos = BlockClassifier.toBlockPos3i(player.blockPosition());
+        BlockPos3i playerPos = resolveStandingTile(player, grid);
         while (pathIndex < currentPath.size() - 1 && isWaypointReached(playerPos, currentPath.get(pathIndex), player)) {
             pathIndex++;
             watchdog.reset();
@@ -1248,6 +1635,18 @@ public final class SurvivalBuildExecutor {
         }
 
         BlockPos3i wp = currentPath.get(pathIndex);
+        if (pathIndex == currentPath.size() - 1
+            && Math.hypot((wp.x() + 0.5) - player.getX(), (wp.z() + 0.5) - player.getZ()) <= 0.22
+            && Math.abs(wp.y() - player.getY()) <= 0.4) {
+            int ticks = ++arrivedIdleTicks;
+            clearPath();
+            if (ticks > 4) {
+                arrivedIdleTicks = 0;
+                return Optional.empty();
+            }
+            return Optional.of(BodyIntent.IDLE);
+        }
+        arrivedIdleTicks = 0;
         StuckWatchdog.Action action = watchdog.update(playerPos, wp);
         boolean nudge = false;
         if (action == StuckWatchdog.Action.EXHAUSTED || action == StuckWatchdog.Action.REPLAN) {
@@ -1257,7 +1656,7 @@ public final class SurvivalBuildExecutor {
                 return Optional.empty();
             }
             nudge = action == StuckWatchdog.Action.REPLAN;
-            BlockPos3i standTile = findStandTile(grid, playerPos, target, avoidStandingIn, maxReach, preferredYaw, aimPoint);
+            BlockPos3i standTile = findStandTile(grid, playerPos, target, avoidStandingIn, maxReach, preferredYaw, aimPoint, hasLineOfSight);
             if (standTile == null) {
                 clearPath();
                 return Optional.empty();
@@ -1274,7 +1673,8 @@ public final class SurvivalBuildExecutor {
         }
 
         float[] look = anglesToward(player, new Vec3(wp.x() + 0.5, wp.y(), wp.z() + 0.5));
-        boolean jump = nudge || wp.y() > playerPos.y() || player.isInWater();
+        double wpHoriz = Math.hypot((wp.x() + 0.5) - player.getX(), (wp.z() + 0.5) - player.getZ());
+        boolean jump = nudge || (wp.y() > playerPos.y() && player.getY() < wp.y() - 0.1 && wpHoriz <= 1.3) || player.isInWater();
         boolean left = false;
         boolean right = false;
         if (nudge) {
@@ -1292,81 +1692,26 @@ public final class SurvivalBuildExecutor {
         BlockPos3i playerPos,
         BlockPos3i target,
         Set<BlockPos3i> avoidStandingIn,
-        double maxReach
-    ) {
-        return findStandTile(grid, playerPos, target, avoidStandingIn, maxReach, null, centerOf(target));
-    }
-
-    private BlockPos3i findStandTile(
-        WalkabilityGrid grid,
-        BlockPos3i playerPos,
-        BlockPos3i target,
-        Set<BlockPos3i> avoidStandingIn,
         double maxReach,
         Float preferredYaw,
-        Vec3 aimPoint
+        Vec3 aimPoint,
+        Predicate<BlockPos3i> hasLineOfSight
     ) {
-        List<BlockPos3i> candidates = new ArrayList<>();
-        double maxReachSq = maxReach * maxReach;
-        for (int dy = -4; dy <= 2; dy++) {
-            int y = target.y() + dy;
-            for (int dx = -3; dx <= 3; dx++) {
-                int x = target.x() + dx;
-                for (int dz = -3; dz <= 3; dz++) {
-                    int z = target.z() + dz;
-                    BlockPos3i stand = new BlockPos3i(x, y, z);
-                    BlockPos3i head = stand.add(0, 1, 0);
-                    if (avoidStandingIn.contains(stand) || avoidStandingIn.contains(head)) {
-                        continue;
-                    }
-                    double ex = (x + 0.5) - (target.x() + 0.5);
-                    double ey = (y + 1.62) - (target.y() + 0.5);
-                    double ez = (z + 0.5) - (target.z() + 0.5);
-                    if (ex * ex + ey * ey + ez * ez > maxReachSq) {
-                        continue;
-                    }
-                    BlockPos3i ground = stand.add(0, -1, 0);
-                    if (!grid.isStandable(ground) || grid.isHazard(ground)) {
-                        continue;
-                    }
-                    if (!grid.isPassable(stand) || grid.isHazard(stand)) {
-                        continue;
-                    }
-                    if (!grid.isPassable(head) || grid.isHazard(head)) {
-                        continue;
-                    }
-                    candidates.add(stand);
-                }
-            }
-        }
-        if (preferredYaw != null) {
-            candidates.sort(Comparator
-                .comparingInt((BlockPos3i c) -> yawDiffDegrees(yawFromTileToPoint(c, aimPoint), preferredYaw) <= FACING_YAW_TOLERANCE ? 0 : 1)
-                .thenComparingInt((BlockPos3i c) -> (int) (yawDiffDegrees(yawFromTileToPoint(c, aimPoint), preferredYaw) / 15.0f))
-                .thenComparingInt((BlockPos3i c) -> Math.abs(c.y() - playerPos.y()) <= 1 ? 0 : 1)
-                .thenComparingLong(playerPos::distanceSquared)
-                .thenComparing(Blueprint.POS_ORDER));
-        } else {
-            candidates.sort(Comparator
-                .comparingInt((BlockPos3i c) -> Math.abs(c.y() - playerPos.y()) <= 1 ? 0 : 1)
-                .thenComparingLong(playerPos::distanceSquared)
-                .thenComparing(Blueprint.POS_ORDER));
-        }
-        int probes = 0;
-        for (BlockPos3i candidate : candidates) {
-            if (candidate.equals(playerPos)) {
-                return candidate;
-            }
-            if (probes >= MAX_STAND_CANDIDATE_PROBES) {
-                break;
-            }
-            probes++;
-            PathResult test = findPathWithWaterFallback(grid, playerPos, candidate, false);
-            if (test instanceof PathResult.Found) {
-                return candidate;
-            }
-        }
-        return null;
+        return StandTileSelector.select(
+            grid,
+            playerPos,
+            target,
+            avoidStandingIn,
+            maxReach,
+            preferredYaw,
+            aimPoint.x,
+            aimPoint.y,
+            aimPoint.z,
+            hasLineOfSight,
+            candidate -> findPathWithWaterFallback(grid, playerPos, candidate, false) instanceof PathResult.Found,
+            FACING_YAW_TOLERANCE,
+            MAX_STAND_CANDIDATE_PROBES
+        );
     }
 
     private PathResult findPathWithWaterFallback(
@@ -1490,48 +1835,449 @@ public final class SurvivalBuildExecutor {
         return -1;
     }
 
+    private BlockPos3i nextPendingElevationScaffold(ClientLevel level) {
+        if (activeElevationStep != stepCursor || activeElevationPlan.isEmpty()) {
+            return null;
+        }
+        for (BlockPos3i pos : activeElevationPlan) {
+            if (realBlueprintPositions.contains(pos) || LineOfSightChecker.isSolidSupport(level, pos)) {
+                continue;
+            }
+            if (scaffoldAttempts.getOrDefault(pos, 0) >= MAX_SCAFFOLD_ATTEMPTS) {
+                clearElevationPlan();
+                return null;
+            }
+            return pos;
+        }
+        clearElevationPlan();
+        return null;
+    }
+
+    private void clearElevationPlan() {
+        activeElevationPlan.clear();
+        activeElevationStep = -1;
+    }
+
     private BlockPos3i findNextScaffoldNeeded(ClientLevel level, PlacementStep step) {
-        if (!step.requiresScaffold() || isSolidAt(level, step.supportPos())) {
+        if (!step.requiresScaffold() || LineOfSightChecker.isSolidSupport(level, step.supportPos())) {
             return null;
         }
         Set<BlockPos3i> targetSet = new HashSet<>(scaffoldTargets);
         BlockPos3i cursor = step.supportPos();
         BlockPos3i lowestMissing = null;
-        while (targetSet.contains(cursor) && !realBlueprintPositions.contains(cursor) && !isSolidAt(level, cursor)) {
+        while (targetSet.contains(cursor) && !realBlueprintPositions.contains(cursor) && !LineOfSightChecker.isSolidSupport(level, cursor)) {
+            if (scaffoldAttempts.getOrDefault(cursor, 0) >= MAX_SCAFFOLD_ATTEMPTS) {
+                return null;
+            }
             lowestMissing = cursor;
             cursor = cursor.add(0, -1, 0);
         }
-        if (lowestMissing != null) {
-            return lowestMissing;
-        }
-        for (BlockPos3i pos : scaffoldTargets) {
-            if (!realBlueprintPositions.contains(pos) && !isSolidAt(level, pos) && pos.y() < step.target().y()) {
-                return pos;
-            }
-        }
-        return null;
+        return lowestMissing;
     }
 
     private int countPendingScaffolds(ClientLevel level, PlacementStep step) {
-        if (!step.requiresScaffold() || isSolidAt(level, step.supportPos())) {
+        if (!step.requiresScaffold() || LineOfSightChecker.isSolidSupport(level, step.supportPos())) {
             return 0;
         }
         Set<BlockPos3i> targetSet = new HashSet<>(scaffoldTargets);
         int count = 0;
         BlockPos3i cursor = step.supportPos();
-        while (targetSet.contains(cursor) && !realBlueprintPositions.contains(cursor) && !isSolidAt(level, cursor)) {
+        while (targetSet.contains(cursor) && !realBlueprintPositions.contains(cursor) && !LineOfSightChecker.isSolidSupport(level, cursor)) {
             count++;
             cursor = cursor.add(0, -1, 0);
         }
         return Math.max(1, count);
     }
 
-    private static ScaffoldSupport findScaffoldSupport(ClientLevel level, BlockPos3i target) {
+    private BlockPos3i queueDynamicScaffoldColumn(ClientLevel level, BlockPos3i top) {
+        List<BlockPos3i> column = new ArrayList<>();
+        BlockPos3i cursor = top;
+        while (!LineOfSightChecker.isSolidSupport(level, cursor)) {
+            if (level.isOutsideBuildHeight(cursor.y())
+                || !level.hasChunk(cursor.chunkX(), cursor.chunkZ())
+                || realBlueprintPositions.contains(cursor)
+                || column.size() >= MAX_DYNAMIC_SCAFFOLD_HEIGHT) {
+                return null;
+            }
+            column.add(cursor);
+            cursor = cursor.add(0, -1, 0);
+        }
+        if (column.isEmpty()) {
+            return null;
+        }
+        for (BlockPos3i pos : column) {
+            if (!scaffoldTargets.contains(pos)) {
+                scaffoldTargets.add(pos);
+            }
+        }
+        return column.getLast();
+    }
+
+    private static BlockPos3i resolveStandingTile(LocalPlayer player, WalkabilityGrid grid) {
+        BlockPos3i raw = BlockClassifier.toBlockPos3i(player.blockPosition());
+        if (grid.isStandable(raw.add(0, -1, 0))
+            && grid.isPassable(raw)
+            && grid.isPassable(raw.add(0, 1, 0))) {
+            return raw;
+        }
+        int footY = (int) Math.floor(player.getY() + 0.01);
+        double px = player.getX();
+        double pz = player.getZ();
+        double r = 0.29;
+        double[][] corners = {
+            {px - r, pz - r},
+            {px - r, pz + r},
+            {px + r, pz - r},
+            {px + r, pz + r}
+        };
+        BlockPos3i best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (double[] c : corners) {
+            BlockPos3i cand = new BlockPos3i((int) Math.floor(c[0]), footY, (int) Math.floor(c[1]));
+            if (!grid.isStandable(cand.add(0, -1, 0))
+                || !grid.isPassable(cand)
+                || !grid.isPassable(cand.add(0, 1, 0))) {
+                continue;
+            }
+            double dx = (cand.x() + 0.5) - px;
+            double dz = (cand.z() + 0.5) - pz;
+            double dSq = dx * dx + dz * dz;
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                best = cand;
+            }
+        }
+        return best != null ? best : raw;
+    }
+
+    private BlockPos3i queueElevationStandScaffold(
+        ClientLevel level,
+        LocalPlayer player,
+        WalkabilityGrid grid,
+        BlockPos3i target,
+        Set<BlockPos3i> avoidSet,
+        BlockPos3i supportPos,
+        Direction mcFace,
+        Vec3 hitVec,
+        boolean prependToActivePlan,
+        boolean losClear,
+        Float preferredYaw,
+        boolean requireFacingAlign
+    ) {
+        List<Integer> feetCandidates = new ArrayList<>();
+        if (hitVec.y > player.getY() + LineOfSightChecker.STANDING_EYE_HEIGHT - 0.1) {
+            feetCandidates.add((int) Math.floor(hitVec.y - LineOfSightChecker.STANDING_EYE_HEIGHT) + 1);
+        } else if (!losClear) {
+            int basePlayerY = (int) Math.floor(player.getY());
+            feetCandidates.add(basePlayerY + 1);
+            feetCandidates.add(basePlayerY + 2);
+        } else if (requireFacingAlign && preferredYaw != null) {
+            feetCandidates.add(Math.max((int) Math.floor(player.getY()), (int) Math.floor(hitVec.y - LineOfSightChecker.STANDING_EYE_HEIGHT) + 1));
+        } else {
+            return null;
+        }
+        boolean sneak = isInteractableAt(level, supportPos);
+        BlockPos3i playerPos = resolveStandingTile(player, grid);
+        Set<BlockPos3i> noStand = new HashSet<>(avoidSet);
+        noStand.add(target);
+        Set<BlockPos3i> noScaffold = new HashSet<>(noStand);
+        noScaffold.addAll(realBlueprintPositions);
+
+        List<int[]> offsets = new ArrayList<>();
+        int maxDist = (!losClear || requireFacingAlign) ? 3 : 2;
+        for (int dist = 1; dist <= maxDist; dist++) {
+            for (int dx = -dist; dx <= dist; dx++) {
+                for (int dz = -dist; dz <= dist; dz++) {
+                    if (Math.abs(dx) + Math.abs(dz) == dist) {
+                        offsets.add(new int[]{dx, dz});
+                    }
+                }
+            }
+        }
+        offsets.sort(Comparator.comparingInt((int[] off) -> {
+            if (preferredYaw == null) {
+                return 0;
+            }
+            BlockPos3i cand = new BlockPos3i(target.x() + off[0], feetCandidates.getFirst(), target.z() + off[1]);
+            return yawDiffDegrees(yawFromTileToPoint(cand, hitVec), preferredYaw) <= FACING_YAW_TOLERANCE ? 0 : 1;
+        }).thenComparingInt(off -> {
+            int sx = target.x() + off[0];
+            int sz = target.z() + off[1];
+            int dpx = sx - playerPos.x();
+            int dpz = sz - playerPos.z();
+            return dpx * dpx + dpz * dpz;
+        }));
+        for (int neededFeetY : feetCandidates) {
+            for (int[] off : offsets) {
+                int sx = target.x() + off[0];
+                int sz = target.z() + off[1];
+                if (sx == playerPos.x() && sz == playerPos.z() && neededFeetY == playerPos.y()) {
+                    continue;
+                }
+                BlockPos3i topStand = new BlockPos3i(sx, neededFeetY, sz);
+                if (preferredYaw != null && requireFacingAlign
+                    && yawDiffDegrees(yawFromTileToPoint(topStand, hitVec), preferredYaw) > FACING_YAW_TOLERANCE) {
+                    continue;
+                }
+                if (noStand.contains(topStand) || noStand.contains(topStand.add(0, 1, 0))) {
+                    continue;
+                }
+                Vec3 candEye = LineOfSightChecker.eyePosForCandidate(topStand, sneak);
+                if (candEye.distanceTo(hitVec) > STAND_REACH_DIST) {
+                    continue;
+                }
+                if (!LineOfSightChecker.checkPlacement(level, player, candEye, supportPos, mcFace, hitVec).clear()) {
+                    continue;
+                }
+                List<BlockPos3i> plan = new ArrayList<>();
+                Set<BlockPos3i> visitedCols = new HashSet<>();
+                if (!collectElevationStair(level, grid, playerPos, sx, sz, neededFeetY - 1, noScaffold, visitedCols, plan)) {
+                    continue;
+                }
+                boolean blocked = false;
+                List<BlockPos3i> missing = new ArrayList<>();
+                for (BlockPos3i pos : plan) {
+                    if (scaffoldAttempts.getOrDefault(pos, 0) >= MAX_SCAFFOLD_ATTEMPTS) {
+                        blocked = true;
+                        break;
+                    }
+                    if (!LineOfSightChecker.isSolidSupport(level, pos) && !pos.equals(activeScaffoldTarget)) {
+                        missing.add(pos);
+                    }
+                }
+                if (blocked || missing.isEmpty()) {
+                    continue;
+                }
+                if (prependToActivePlan && activeElevationStep == stepCursor) {
+                    List<BlockPos3i> combined = new ArrayList<>(missing);
+                    for (BlockPos3i existing : activeElevationPlan) {
+                        if (!combined.contains(existing)) {
+                            combined.add(existing);
+                        }
+                    }
+                    activeElevationPlan.clear();
+                    activeElevationPlan.addAll(combined);
+                } else {
+                    activeElevationPlan.clear();
+                    activeElevationPlan.addAll(missing);
+                    activeElevationStep = stepCursor;
+                }
+                LOGGER.info(
+                    "ELEVATION_PLAN step={} target={} topStand={} blocks={}",
+                    stepCursor,
+                    target.toKeyString(),
+                    topStand.toKeyString(),
+                    missing.stream().map(BlockPos3i::toKeyString).toList()
+                );
+                return missing.getFirst();
+            }
+        }
+        return null;
+    }
+
+    private boolean collectElevationStair(
+        ClientLevel level,
+        WalkabilityGrid grid,
+        BlockPos3i playerPos,
+        int x,
+        int z,
+        int topSolidY,
+        Set<BlockPos3i> reserved,
+        Set<BlockPos3i> visitedCols,
+        List<BlockPos3i> out
+    ) {
+        BlockPos3i colKey = new BlockPos3i(x, 0, z);
+        if (!visitedCols.add(colKey)) {
+            return false;
+        }
+        if (level.isOutsideBuildHeight(topSolidY) || !level.hasChunk(x >> 4, z >> 4)) {
+            return false;
+        }
+        if (!isAirOrReplaceable(level, new BlockPos3i(x, topSolidY + 1, z))
+            || !isAirOrReplaceable(level, new BlockPos3i(x, topSolidY + 2, z))) {
+            return false;
+        }
+        int baseY = findSolidGroundY(level, x, z, topSolidY);
+        if (baseY == Integer.MIN_VALUE || topSolidY - baseY > MAX_ELEVATION_STAIR_HEIGHT) {
+            return false;
+        }
+        List<BlockPos3i> column = new ArrayList<>();
+        for (int y = baseY + 1; y <= topSolidY; y++) {
+            BlockPos3i p = new BlockPos3i(x, y, z);
+            if (reserved.contains(p)) {
+                return false;
+            }
+            if (!LineOfSightChecker.isSolidSupport(level, p)) {
+                column.add(p);
+            }
+        }
+        List<int[]> dirs = new ArrayList<>(List.of(new int[]{1, 0}, new int[]{-1, 0}, new int[]{0, 1}, new int[]{0, -1}));
+        dirs.sort(Comparator.comparingInt(d -> {
+            int dpx = (x + d[0]) - playerPos.x();
+            int dpz = (z + d[1]) - playerPos.z();
+            return dpx * dpx + dpz * dpz;
+        }));
+        boolean alreadyClimbable = false;
+        for (int[] d : dirs) {
+            int nx = x + d[0];
+            int nz = z + d[1];
+            BlockPos3i stepBelow = new BlockPos3i(nx, topSolidY - 1, nz);
+            BlockPos3i stepHead = new BlockPos3i(nx, topSolidY, nz);
+            BlockPos3i stepHead2 = new BlockPos3i(nx, topSolidY + 1, nz);
+            if (LineOfSightChecker.isSolidSupport(level, stepBelow)
+                && isAirOrReplaceable(level, stepHead)
+                && isAirOrReplaceable(level, stepHead2)
+                && findPathWithWaterFallback(grid, playerPos, stepHead, false) instanceof PathResult.Found) {
+                alreadyClimbable = true;
+                break;
+            }
+        }
+        if (!alreadyClimbable && topSolidY <= baseY + 1) {
+            for (int[] d : dirs) {
+                int nx = x + d[0];
+                int nz = z + d[1];
+                BlockPos3i adjGround = new BlockPos3i(nx, topSolidY, nz);
+                BlockPos3i adjHead = new BlockPos3i(nx, topSolidY + 1, nz);
+                BlockPos3i adjHead2 = new BlockPos3i(nx, topSolidY + 2, nz);
+                if (LineOfSightChecker.isSolidSupport(level, adjGround)
+                    && isAirOrReplaceable(level, adjHead)
+                    && isAirOrReplaceable(level, adjHead2)
+                    && findPathWithWaterFallback(grid, playerPos, adjHead, false) instanceof PathResult.Found) {
+                    alreadyClimbable = true;
+                    break;
+                }
+            }
+        }
+        if (!alreadyClimbable) {
+            boolean foundStep = false;
+            for (int[] d : dirs) {
+                int nx = x + d[0];
+                int nz = z + d[1];
+                if (nx == playerPos.x() && nz == playerPos.z()) {
+                    continue;
+                }
+                List<BlockPos3i> sub = new ArrayList<>();
+                Set<BlockPos3i> subVisited = new HashSet<>(visitedCols);
+                if (collectElevationStair(level, grid, playerPos, nx, nz, topSolidY - 1, reserved, subVisited, sub)) {
+                    out.addAll(sub);
+                    foundStep = true;
+                    break;
+                }
+            }
+            if (!foundStep) {
+                return false;
+            }
+        }
+        out.addAll(column);
+        return true;
+    }
+
+    private static int findSolidGroundY(ClientLevel level, int x, int z, int startY) {
+        for (int y = startY; y >= startY - MAX_ELEVATION_STAIR_HEIGHT - 1; y--) {
+            if (level.isOutsideBuildHeight(y) || !level.hasChunk(x >> 4, z >> 4)) {
+                return Integer.MIN_VALUE;
+            }
+            if (LineOfSightChecker.isSolidSupport(level, new BlockPos3i(x, y, z))) {
+                return y;
+            }
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    private static boolean isAirOrReplaceable(ClientLevel level, BlockPos3i pos) {
+        if (level.isOutsideBuildHeight(pos.y()) || !level.hasChunk(pos.chunkX(), pos.chunkZ())) {
+            return false;
+        }
+        BlockState state = level.getBlockState(new BlockPos(pos.x(), pos.y(), pos.z()));
+        return state.isAir() || (state.canBeReplaced() && state.getFluidState().isEmpty());
+    }
+
+    private static ScaffoldSupport findScaffoldSupport(ClientLevel level, LocalPlayer player, BlockPos3i target) {
+        Face[] order = {Face.DOWN, Face.NORTH, Face.SOUTH, Face.EAST, Face.WEST, Face.UP};
+        ScaffoldSupport firstSolid = null;
+        Vec3 eyePos = player.getEyePosition();
+        for (Face dir : order) {
+            BlockPos3i neighbor = dir.offset(target);
+            if (!LineOfSightChecker.isSolidSupport(level, neighbor)) {
+                continue;
+            }
+            ScaffoldSupport candidate = new ScaffoldSupport(neighbor, dir.opposite());
+            if (firstSolid == null) {
+                firstSolid = candidate;
+            }
+            Vec3 hitVec = scaffoldHitVec(candidate);
+            if (LineOfSightChecker.checkPlacement(level, player, eyePos, neighbor, toMcDirection(candidate.face()), hitVec).clear()) {
+                return candidate;
+            }
+        }
+        return firstSolid;
+    }
+
+    private ScaffoldSupport findReachableVisibleScaffoldSupport(
+        ClientLevel level,
+        LocalPlayer player,
+        WalkabilityGrid grid,
+        BlockPos3i target
+    ) {
+        BlockPos3i playerPos = resolveStandingTile(player, grid);
         Face[] order = {Face.DOWN, Face.NORTH, Face.SOUTH, Face.EAST, Face.WEST, Face.UP};
         for (Face dir : order) {
             BlockPos3i neighbor = dir.offset(target);
-            if (isSolidAt(level, neighbor)) {
-                return new ScaffoldSupport(neighbor, dir.opposite());
+            if (!LineOfSightChecker.isSolidSupport(level, neighbor)) {
+                continue;
+            }
+            ScaffoldSupport candidate = new ScaffoldSupport(neighbor, dir.opposite());
+            Vec3 hitVec = scaffoldHitVec(candidate);
+            Direction mcFace = toMcDirection(candidate.face());
+            boolean sneak = isInteractableAt(level, neighbor);
+            BlockPos3i stand = findStandTile(
+                grid,
+                playerPos,
+                target,
+                Set.of(target),
+                STAND_REACH_DIST,
+                null,
+                hitVec,
+                c -> LineOfSightChecker.checkPlacement(level, player, LineOfSightChecker.eyePosForCandidate(c, sneak), neighbor, mcFace, hitVec).clear()
+            );
+            if (stand != null) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private SupportChoice findFallbackSupport(
+        ClientLevel level,
+        LocalPlayer player,
+        WalkabilityGrid grid,
+        BlockPos3i target,
+        Set<BlockPos3i> avoidSet
+    ) {
+        BlockPos3i playerPos = resolveStandingTile(player, grid);
+        Face[] order = {Face.DOWN, Face.NORTH, Face.SOUTH, Face.EAST, Face.WEST, Face.UP};
+        for (Face dir : order) {
+            BlockPos3i neighbor = dir.offset(target);
+            if (!LineOfSightChecker.isSolidSupport(level, neighbor)) {
+                continue;
+            }
+            Face clickFace = dir.opposite();
+            double hitY = clickFace == Face.UP ? 1.0 : clickFace == Face.DOWN ? 0.0 : 0.5;
+            Vec3 hitVec = computeClickVec(neighbor, clickFace, hitY);
+            Direction mcFace = toMcDirection(clickFace);
+            boolean sneak = isInteractableAt(level, neighbor);
+            BlockPos3i stand = findStandTile(
+                grid,
+                playerPos,
+                target,
+                avoidSet,
+                STAND_REACH_DIST,
+                null,
+                hitVec,
+                c -> LineOfSightChecker.checkPlacement(level, player, LineOfSightChecker.eyePosForCandidate(c, sneak), neighbor, mcFace, hitVec).clear()
+            );
+            if (stand != null) {
+                return new SupportChoice(neighbor, clickFace, hitY);
             }
         }
         return null;
@@ -1718,7 +2464,7 @@ public final class SurvivalBuildExecutor {
         this.blueprint = record.blueprint();
         this.steps = translatedSteps;
         this.expectedByPos = expected;
-        this.scaffoldTargets = translatedScaffolds;
+        this.scaffoldTargets = new ArrayList<>(translatedScaffolds);
         this.realBlueprintPositions = computeRealBlueprintPositions(translatedSteps);
         this.affectedCells = computeAffectedCells(record.dimension(), translatedSteps, translatedScaffolds);
         this.scaffoldPlaced = new TreeSet<>(Blueprint.POS_ORDER);
@@ -1734,6 +2480,7 @@ public final class SurvivalBuildExecutor {
         this.elapsedTicks = record.elapsedTicks();
         this.active = markActive;
         this.yawAlignAttemptedStep = -1;
+        this.scaffoldAttempts.clear();
         resetSubState();
         triedContainers.clear();
         restockTargetCounts.clear();
@@ -1764,6 +2511,8 @@ public final class SurvivalBuildExecutor {
         lastError = null;
         elapsedTicks = 0L;
         yawAlignAttemptedStep = -1;
+        scaffoldAttempts.clear();
+        clearElevationPlan();
         triedContainers.clear();
         restockTargetCounts.clear();
         resetSubState();
@@ -1774,11 +2523,13 @@ public final class SurvivalBuildExecutor {
         resetTransientActionState();
         activeScaffoldTarget = null;
         activeScaffoldSupport = null;
+        scaffoldTargetTicks = 0;
         restockContainerPos = null;
         restockContainerKind = null;
         restockContainerBlockId = null;
         restockInteractSent = false;
         containerWaitTicks = 0;
+        arrivedIdleTicks = 0;
     }
 
     private void resetTransientActionState() {
@@ -1786,6 +2537,7 @@ public final class SurvivalBuildExecutor {
         aimGate.reset();
         awaitingVerify = false;
         verifyWaitTicks = 0;
+        activeBuildSupportOverride = null;
         wrongBlockBreakPending = false;
     }
 
@@ -2039,6 +2791,20 @@ public final class SurvivalBuildExecutor {
         };
     }
 
+    private static Direction selectVisibleFace(ClientLevel level, LocalPlayer player, BlockPos3i target) {
+        Direction preferred = selectFaceTowardPlayer(player, target);
+        Vec3 eyePos = player.getEyePosition();
+        if (LineOfSightChecker.checkTarget(level, player, eyePos, target, computeClickVec(target, preferred, 0.5)).clear()) {
+            return preferred;
+        }
+        for (Direction face : Direction.values()) {
+            if (LineOfSightChecker.checkTarget(level, player, eyePos, target, computeClickVec(target, face, 0.5)).clear()) {
+                return face;
+            }
+        }
+        return preferred;
+    }
+
     private static Direction selectFaceTowardPlayer(LocalPlayer player, BlockPos3i target) {
         Vec3 eye = player.getEyePosition();
         double dx = eye.x - (target.x() + 0.5);
@@ -2091,15 +2857,28 @@ public final class SurvivalBuildExecutor {
         return Math.abs(SmoothLookController.wrapDegrees(yawA - yawB));
     }
 
-    private static void logAimAudit(String kind, BlockPos3i target, AimDecision aim, LocalPlayer player) {
+    private static void logAimAudit(
+        String kind,
+        BlockPos3i target,
+        AimDecision aim,
+        LocalPlayer player,
+        ClientLevel level,
+        BlockPos3i supportPos,
+        boolean supportSolid,
+        LineOfSightChecker.RayCheck los
+    ) {
         LOGGER.info(
-            "AIM_AUDIT kind={} target={} yawErr={} pitchErr={} settleTicks={} sneak={}",
+            "AIM_AUDIT kind={} target={} yawErr={} pitchErr={} settleTicks={} sneak={} supportBlock={} supportSolid={} losClear={} occluderBlock={}",
             kind,
             target.toKeyString(),
             String.format(Locale.ROOT, "%.2f", aim.yawErrorDegrees()),
             String.format(Locale.ROOT, "%.2f", aim.pitchErrorDegrees()),
             aim.settledTicks(),
-            player.isShiftKeyDown()
+            player.isShiftKeyDown(),
+            LineOfSightChecker.blockIdAt(level, supportPos),
+            supportSolid,
+            los.clear(),
+            los.occluderBlock()
         );
     }
 
@@ -2138,5 +2917,8 @@ public final class SurvivalBuildExecutor {
     }
 
     private record ScaffoldSupport(BlockPos3i pos, Face face) {
+    }
+
+    private record SupportChoice(BlockPos3i supportPos, Face clickFace, double hitY) {
     }
 }

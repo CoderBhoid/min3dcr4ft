@@ -78,6 +78,12 @@ final class ClientInputActuator {
                     if (breakingPos != null) {
                         mc.gameMode.stopDestroyBlock();
                     }
+                    BlockPos3i targetPos = new BlockPos3i(pos.getX(), pos.getY(), pos.getZ());
+                    Vec3 targetCenter = new Vec3(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+                    if (!LineOfSightChecker.checkTarget(mc.level, player, player.getEyePosition(), targetPos, targetCenter).clear()) {
+                        mc.options.keyAttack.setDown(false);
+                        return;
+                    }
                     mc.gameMode.startDestroyBlock(pos, face);
                     player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
                     breakingPos = pos;

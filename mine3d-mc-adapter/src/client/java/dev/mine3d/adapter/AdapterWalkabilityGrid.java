@@ -7,6 +7,7 @@ import dev.mine3d.spatial.HazardKind;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
@@ -75,6 +76,9 @@ final class AdapterWalkabilityGrid implements WalkabilityGrid {
         }
         belowPos.set(x, belowY, z);
         BlockState belowState = level.getBlockState(belowPos);
+        if (belowState.getBlock() instanceof DoorBlock) {
+            return true;
+        }
         VoxelShape belowShape = belowState.getCollisionShape(level, belowPos);
         return !belowShape.isEmpty() && belowShape.max(Direction.Axis.Y) > 1.0;
     }
