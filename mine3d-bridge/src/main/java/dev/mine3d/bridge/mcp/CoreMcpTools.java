@@ -65,6 +65,10 @@ public final class CoreMcpTools {
     private static final double DEFAULT_FOLLOW_DISTANCE = 3.0;
     private static final int MAX_EXPLORE_RADIUS = 128;
     private static final int MAX_GATHER_COUNT = 256;
+    private static final int MAX_TRANSFER_COUNT = 2304;
+    private static final int MAX_CRAFT_COUNT = 256;
+    private static final Set<String> EQUIP_HANDS = Set.of("main", "offhand");
+    private static final Set<String> CHEST_ACTIONS = Set.of("take", "store");
     private static final int DEFAULT_CASTLE_SIZE = 21;
     private static final int MIN_CASTLE_SIZE = 9;
     private static final int MAX_CASTLE_SIZE = 65;
@@ -132,6 +136,21 @@ public final class CoreMcpTools {
         """;
     private static final String SCHEMA_IMPORT_BLUEPRINT = """
         {"type":"object","properties":{"filename":{"type":"string"},"format":{"type":"string","enum":["auto","json","schem_v2","schem_v3","litematic"]}},"required":["filename"]}
+        """;
+    private static final String SCHEMA_EQUIP_ITEM = """
+        {"type":"object","properties":{"item_id":{"type":"string"},"hand":{"type":"string","enum":["main","offhand"]}},"required":["item_id"]}
+        """;
+    private static final String SCHEMA_EQUIP_ARMOR = """
+        {"type":"object","properties":{"auto_best":{"type":"boolean"},"item_id":{"type":"string"}}}
+        """;
+    private static final String SCHEMA_DROP_ITEM = """
+        {"type":"object","properties":{"item_id":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":2304},"toward_player":{"type":"string"}},"required":["item_id"]}
+        """;
+    private static final String SCHEMA_CHEST_TRANSFER = """
+        {"type":"object","properties":{"pos":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}},"required":["x","y","z"]},"action":{"type":"string","enum":["take","store"]},"item_id":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":2304}},"required":["pos","action","item_id","count"]}
+        """;
+    private static final String SCHEMA_CRAFT_ITEM = """
+        {"type":"object","properties":{"item_id":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":256},"use_nearby_table":{"type":"boolean"}},"required":["item_id"]}
         """;
 
     private CoreMcpTools() {
@@ -218,7 +237,12 @@ public final class CoreMcpTools {
             new ToolDescriptor("resume_survival_build", "Resumes a paused survival blueprint build from saved progress.", SCHEMA_EMPTY.trim()),
             new ToolDescriptor("undo_last_creative_build", "Undoes the most recent creative blueprint build.", SCHEMA_EMPTY.trim()),
             new ToolDescriptor("export_blueprint", "Exports a cached blueprint to json, schem_v2, schem_v3, or litematic in the schematics directory.", SCHEMA_EXPORT_BLUEPRINT.trim()),
-            new ToolDescriptor("import_blueprint", "Imports a blueprint from json, Sponge schematic, or Litematic format into the blueprint cache.", SCHEMA_IMPORT_BLUEPRINT.trim())
+            new ToolDescriptor("import_blueprint", "Imports a blueprint from json, Sponge schematic, or Litematic format into the blueprint cache.", SCHEMA_IMPORT_BLUEPRINT.trim()),
+            new ToolDescriptor("equip_item", "Equips an item from inventory into the main hand or offhand.", SCHEMA_EQUIP_ITEM.trim()),
+            new ToolDescriptor("equip_armor", "Equips the best available armor automatically or a specific armor item.", SCHEMA_EQUIP_ARMOR.trim()),
+            new ToolDescriptor("drop_item", "Drops a count of an item from inventory, optionally toward a player.", SCHEMA_DROP_ITEM.trim()),
+            new ToolDescriptor("chest_transfer", "Takes or stores items in a chest at the target block position.", SCHEMA_CHEST_TRANSFER.trim()),
+            new ToolDescriptor("craft_item", "Crafts an item using inventory ingredients and optionally a nearby crafting table.", SCHEMA_CRAFT_ITEM.trim())
         );
 
         registry.registerAction(new Mine3DActionAddon() {
@@ -250,6 +274,11 @@ public final class CoreMcpTools {
                         case "undo_last_creative_build" -> bridge.undoLastCreativeBuild();
                         case "export_blueprint" -> handleExportBlueprint(bridge, blueprintStore, args);
                         case "import_blueprint" -> handleImportBlueprint(bridge, blueprintStore, args);
+                        case "equip_item" -> handleEquipItem(bridge, args);
+                        case "equip_armor" -> handleEquipArmor(bridge, args);
+                        case "drop_item" -> handleDropItem(bridge, args);
+                        case "chest_transfer" -> handleChestTransfer(bridge, args);
+                        case "craft_item" -> handleCraftItem(bridge, args);
                         default -> ToolResult.failure("Unknown action tool: " + toolName, "UNKNOWN_TOOL");
                     };
                 } catch (IllegalArgumentException | JsonParseException e) {
@@ -729,6 +758,70 @@ public final class CoreMcpTools {
             throw new IllegalArgumentException("count must be between 1 and " + MAX_GATHER_COUNT);
         }
         return bridge.submitGoal(new Goal.GatherMaterials(Map.of(itemId, count)));
+    }
+
+    private static ToolResult handleEquipItem(Mine3DWorldBridge bridge, JsonObject args) {
+        if (!bridge.isWorldReady()) {
+            return worldNotReady();
+        }
+        String itemId = requireNonBlankString(args, "item_id");
+        String hand = hasNonNull(args, "hand") ? requireNonBlankString(args, "hand") : "main";
+        if (!EQUIP_HANDS.contains(hand)) {
+            throw new IllegalArgumentException("hand must be 'main' or 'offhand'");
+        }
+        return bridge.equipItem(itemId, hand);
+    }
+
+    private static ToolResult handleEquipArmor(Mine3DWorldBridge bridge, JsonObject args) {
+        if (!bridge.isWorldReady()) {
+            return worldNotReady();
+        }
+        boolean autoBest = !hasNonNull(args, "auto_best") || args.get("auto_best").getAsBoolean();
+        String itemId = null;
+        if (!autoBest || hasNonNull(args, "item_id")) {
+            itemId = requireNonBlankString(args, "item_id");
+        }
+        return bridge.equipArmor(autoBest, itemId);
+    }
+
+    private static ToolResult handleDropItem(Mine3DWorldBridge bridge, JsonObject args) {
+        if (!bridge.isWorldReady()) {
+            return worldNotReady();
+        }
+        String itemId = requireNonBlankString(args, "item_id");
+        int count = parseIntInRange(args, "count", 1, 1, MAX_TRANSFER_COUNT);
+        String towardPlayer = hasNonNull(args, "toward_player") ? requireNonBlankString(args, "toward_player") : null;
+        return bridge.dropItem(itemId, count, towardPlayer);
+    }
+
+    private static ToolResult handleChestTransfer(Mine3DWorldBridge bridge, JsonObject args) {
+        if (!bridge.isWorldReady()) {
+            return worldNotReady();
+        }
+        if (!hasObject(args, "pos")) {
+            throw new IllegalArgumentException("pos is required");
+        }
+        BlockPos3i pos = parsePos(args.getAsJsonObject("pos"));
+        String action = requireNonBlankString(args, "action");
+        if (!CHEST_ACTIONS.contains(action)) {
+            throw new IllegalArgumentException("action must be 'take' or 'store'");
+        }
+        String itemId = requireNonBlankString(args, "item_id");
+        int count = requireInt(args, "count");
+        if (count < 1 || count > MAX_TRANSFER_COUNT) {
+            throw new IllegalArgumentException("count must be between 1 and " + MAX_TRANSFER_COUNT);
+        }
+        return bridge.chestTransfer(pos, action, itemId, count);
+    }
+
+    private static ToolResult handleCraftItem(Mine3DWorldBridge bridge, JsonObject args) {
+        if (!bridge.isWorldReady()) {
+            return worldNotReady();
+        }
+        String itemId = requireNonBlankString(args, "item_id");
+        int count = parseIntInRange(args, "count", 1, 1, MAX_CRAFT_COUNT);
+        boolean useNearbyTable = !hasNonNull(args, "use_nearby_table") || args.get("use_nearby_table").getAsBoolean();
+        return bridge.craftItem(itemId, count, useNearbyTable);
     }
 
     private static ToolResult handleSendChat(

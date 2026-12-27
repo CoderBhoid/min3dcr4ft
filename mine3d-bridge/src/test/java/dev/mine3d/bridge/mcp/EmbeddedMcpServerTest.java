@@ -85,7 +85,7 @@ class EmbeddedMcpServerTest {
     }
 
     @Test
-    void servesMcpLifecycleAllTwentyTwoToolsSseRateLimitAndReleasesPort() throws Exception {
+    void servesMcpLifecycleAllTwentySevenToolsSseRateLimitAndReleasesPort() throws Exception {
         FakeWorldBridge bridge = new FakeWorldBridge(schematicsDir);
         AddonRegistry registry = new AddonRegistry();
         McpServerConfig config = new McpServerConfig(
@@ -171,7 +171,7 @@ class EmbeddedMcpServerTest {
                     importSchema = schema;
                 }
             }
-            assertEquals(22, toolNames.size());
+            assertEquals(27, toolNames.size());
             assertEquals(Set.of(
                 "get_ego_view",
                 "query_spatial_map",
@@ -194,7 +194,12 @@ class EmbeddedMcpServerTest {
                 "resume_survival_build",
                 "undo_last_creative_build",
                 "export_blueprint",
-                "import_blueprint"
+                "import_blueprint",
+                "equip_item",
+                "equip_armor",
+                "drop_item",
+                "chest_transfer",
+                "craft_item"
             ), toolNames);
             assertNotNull(exportSchema);
             assertNotNull(importSchema);
@@ -585,6 +590,157 @@ class EmbeddedMcpServerTest {
         }
     }
 
+    @Test
+    void servesSurvivalInventoryGearChestAndCraftingTools() throws Exception {
+        FakeWorldBridge bridge = new FakeWorldBridge(schematicsDir);
+        AddonRegistry registry = new AddonRegistry();
+        McpServerConfig config = new McpServerConfig(
+            "127.0.0.1", 0, 50, 128, 16, 48.0, true, false, 2000L, 300L, Set.of("say"), 1500L
+        );
+        CoreMcpTools.register(registry, bridge, config, new BlueprintStore());
+
+        try (EmbeddedMcpServer server = new EmbeddedMcpServer(config, registry, bridge, new SseEventHub(4));
+             HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()) {
+            server.start();
+            URI base = URI.create("http://127.0.0.1:" + server.boundPort());
+            HttpResponse<String> init = postJsonRpc(client, base, null, """
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"survival-test","version":"1.0"}}}
+                """);
+            String sessionId = init.headers().firstValue("Mcp-Session-Id").orElseThrow();
+
+            JsonObject equipDefault = callToolOk(client, base, sessionId, 10, "equip_item",
+                "{\"item_id\":\"minecraft:iron_sword\"}");
+            assertTrue(equipDefault.get("equipped").getAsBoolean());
+            assertEquals("minecraft:iron_sword", bridge.lastEquipItemId.get());
+            assertEquals("main", bridge.lastEquipHand.get());
+
+            JsonObject equipOffhand = callToolOk(client, base, sessionId, 11, "equip_item",
+                "{\"item_id\":\"minecraft:shield\",\"hand\":\"offhand\"}");
+            assertTrue(equipOffhand.get("equipped").getAsBoolean());
+            assertEquals("minecraft:shield", bridge.lastEquipItemId.get());
+            assertEquals("offhand", bridge.lastEquipHand.get());
+
+            JsonObject armorAuto = callToolOk(client, base, sessionId, 12, "equip_armor", "{}");
+            assertTrue(armorAuto.get("equipped").getAsBoolean());
+            assertTrue(bridge.lastArmorAutoBest.get());
+            assertEquals(null, bridge.lastArmorItemId.get());
+
+            JsonObject armorSpecific = callToolOk(client, base, sessionId, 13, "equip_armor",
+                "{\"auto_best\":false,\"item_id\":\"minecraft:iron_chestplate\"}");
+            assertTrue(armorSpecific.get("equipped").getAsBoolean());
+            assertFalse(bridge.lastArmorAutoBest.get());
+            assertEquals("minecraft:iron_chestplate", bridge.lastArmorItemId.get());
+
+            JsonObject dropDefault = callToolOk(client, base, sessionId, 14, "drop_item",
+                "{\"item_id\":\"minecraft:cobblestone\"}");
+            assertTrue(dropDefault.get("dropped").getAsBoolean());
+            assertEquals("minecraft:cobblestone", bridge.lastDropItemId.get());
+            assertEquals(1, bridge.lastDropCount.get());
+            assertEquals(null, bridge.lastDropTowardPlayer.get());
+
+            JsonObject dropExplicit = callToolOk(client, base, sessionId, 15, "drop_item",
+                "{\"item_id\":\"minecraft:oak_planks\",\"count\":16,\"toward_player\":\"Alex\"}");
+            assertTrue(dropExplicit.get("dropped").getAsBoolean());
+            assertEquals("minecraft:oak_planks", bridge.lastDropItemId.get());
+            assertEquals(16, bridge.lastDropCount.get());
+            assertEquals("Alex", bridge.lastDropTowardPlayer.get());
+
+            JsonObject chestTake = callToolOk(client, base, sessionId, 16, "chest_transfer",
+                "{\"pos\":{\"x\":4,\"y\":64,\"z\":-2},\"action\":\"take\",\"item_id\":\"minecraft:iron_ingot\",\"count\":8}");
+            assertTrue(chestTake.get("transferred").getAsBoolean());
+            assertEquals(new BlockPos3i(4, 64, -2), bridge.lastChestPos.get());
+            assertEquals("take", bridge.lastChestAction.get());
+            assertEquals("minecraft:iron_ingot", bridge.lastChestItemId.get());
+            assertEquals(8, bridge.lastChestCount.get());
+
+            JsonObject chestStore = callToolOk(client, base, sessionId, 17, "chest_transfer",
+                "{\"pos\":{\"x\":5,\"y\":65,\"z\":-3},\"action\":\"store\",\"item_id\":\"minecraft:dirt\",\"count\":64}");
+            assertTrue(chestStore.get("transferred").getAsBoolean());
+            assertEquals(new BlockPos3i(5, 65, -3), bridge.lastChestPos.get());
+            assertEquals("store", bridge.lastChestAction.get());
+            assertEquals("minecraft:dirt", bridge.lastChestItemId.get());
+            assertEquals(64, bridge.lastChestCount.get());
+
+            JsonObject craftDefault = callToolOk(client, base, sessionId, 18, "craft_item",
+                "{\"item_id\":\"minecraft:oak_planks\"}");
+            assertTrue(craftDefault.get("crafted").getAsBoolean());
+            assertEquals("minecraft:oak_planks", bridge.lastCraftItemId.get());
+            assertEquals(1, bridge.lastCraftCount.get());
+            assertTrue(bridge.lastCraftUseNearbyTable.get());
+
+            JsonObject craftExplicit = callToolOk(client, base, sessionId, 19, "craft_item",
+                "{\"item_id\":\"minecraft:stick\",\"count\":4,\"use_nearby_table\":false}");
+            assertTrue(craftExplicit.get("crafted").getAsBoolean());
+            assertEquals("minecraft:stick", bridge.lastCraftItemId.get());
+            assertEquals(4, bridge.lastCraftCount.get());
+            assertFalse(bridge.lastCraftUseNearbyTable.get());
+
+            bridge.nextEquipItemResult.set(ToolResult.failure("Item not found in inventory", "ITEM_NOT_FOUND"));
+            JsonObject equipMissing = callToolRaw(client, base, sessionId, 20, "equip_item",
+                "{\"item_id\":\"minecraft:netherite_sword\"}");
+            assertTrue(equipMissing.get("isError").getAsBoolean());
+            assertTrue(equipMissing.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("ITEM_NOT_FOUND"));
+
+            bridge.nextCraftResult.set(ToolResult.failure("Crafting table required", "CRAFTING_TABLE_REQUIRED"));
+            JsonObject craftNoTable = callToolRaw(client, base, sessionId, 21, "craft_item",
+                "{\"item_id\":\"minecraft:iron_pickaxe\",\"use_nearby_table\":false}");
+            assertTrue(craftNoTable.get("isError").getAsBoolean());
+            assertTrue(craftNoTable.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("CRAFTING_TABLE_REQUIRED"));
+
+            bridge.nextCraftResult.set(ToolResult.failure("Missing planks", "MISSING_INGREDIENTS"));
+            JsonObject craftMissing = callToolRaw(client, base, sessionId, 22, "craft_item",
+                "{\"item_id\":\"minecraft:chest\",\"count\":2}");
+            assertTrue(craftMissing.get("isError").getAsBoolean());
+            assertTrue(craftMissing.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("MISSING_INGREDIENTS"));
+
+            int equipCallsBefore = bridge.equipItemCalls.get();
+            int armorCallsBefore = bridge.equipArmorCalls.get();
+            int dropCallsBefore = bridge.dropItemCalls.get();
+            int chestCallsBefore = bridge.chestTransferCalls.get();
+            int craftCallsBefore = bridge.craftItemCalls.get();
+
+            for (String[] invalid : new String[][]{
+                {"equip_item", "{\"item_id\":\"minecraft:iron_sword\",\"hand\":\"foot\"}"},
+                {"equip_item", "{\"item_id\":\"  \"}"},
+                {"equip_armor", "{\"auto_best\":false}"},
+                {"equip_armor", "{\"auto_best\":false,\"item_id\":\"\"}"},
+                {"drop_item", "{\"item_id\":\"minecraft:dirt\",\"count\":0}"},
+                {"drop_item", "{\"item_id\":\"minecraft:dirt\",\"count\":2305}"},
+                {"chest_transfer", "{\"pos\":{\"x\":0,\"y\":64,\"z\":0},\"action\":\"burn\",\"item_id\":\"minecraft:coal\",\"count\":1}"},
+                {"chest_transfer", "{\"pos\":{\"x\":0,\"y\":64,\"z\":0},\"action\":\"take\",\"item_id\":\"minecraft:coal\",\"count\":0}"},
+                {"chest_transfer", "{\"action\":\"take\",\"item_id\":\"minecraft:coal\",\"count\":1}"},
+                {"chest_transfer", "{\"pos\":{\"x\":0,\"y\":64,\"z\":0},\"action\":\"take\",\"item_id\":\"minecraft:coal\"}"},
+                {"craft_item", "{\"item_id\":\"minecraft:stick\",\"count\":0}"},
+                {"craft_item", "{\"item_id\":\"minecraft:stick\",\"count\":257}"}
+            }) {
+                JsonObject bad = callToolRaw(client, base, sessionId, 30, invalid[0], invalid[1]);
+                assertTrue(bad.get("isError").getAsBoolean(), () -> "Expected error for " + invalid[0] + " " + invalid[1]);
+                assertTrue(bad.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("INVALID_ARGS"),
+                    () -> "Expected INVALID_ARGS for " + invalid[0] + " " + invalid[1] + " got " + bad);
+            }
+
+            assertEquals(equipCallsBefore, bridge.equipItemCalls.get());
+            assertEquals(armorCallsBefore, bridge.equipArmorCalls.get());
+            assertEquals(dropCallsBefore, bridge.dropItemCalls.get());
+            assertEquals(chestCallsBefore, bridge.chestTransferCalls.get());
+            assertEquals(craftCallsBefore, bridge.craftItemCalls.get());
+
+            bridge.worldReady.set(false);
+            for (String[] tool : new String[][]{
+                {"equip_item", "{\"item_id\":\"minecraft:iron_sword\"}"},
+                {"equip_armor", "{}"},
+                {"drop_item", "{\"item_id\":\"minecraft:dirt\"}"},
+                {"chest_transfer", "{\"pos\":{\"x\":0,\"y\":64,\"z\":0},\"action\":\"take\",\"item_id\":\"minecraft:dirt\",\"count\":1}"},
+                {"craft_item", "{\"item_id\":\"minecraft:stick\"}"}
+            }) {
+                JsonObject notReady = callToolRaw(client, base, sessionId, 40, tool[0], tool[1]);
+                assertTrue(notReady.get("isError").getAsBoolean());
+                assertTrue(notReady.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("WORLD_NOT_READY"));
+            }
+            bridge.worldReady.set(true);
+        }
+    }
+
     private static boolean enumContains(JsonArray arr, String expected) {
         for (JsonElement el : arr) {
             if (expected.equals(el.getAsString())) {
@@ -659,6 +815,40 @@ class EmbeddedMcpServerTest {
         final AtomicReference<LidarRequest> lastLidarRequest = new AtomicReference<>();
         final AtomicReference<Goal> lastGoal = new AtomicReference<>();
         final AtomicInteger stopActionCalls = new AtomicInteger();
+        final AtomicInteger equipItemCalls = new AtomicInteger();
+        final AtomicInteger equipArmorCalls = new AtomicInteger();
+        final AtomicInteger dropItemCalls = new AtomicInteger();
+        final AtomicInteger chestTransferCalls = new AtomicInteger();
+        final AtomicInteger craftItemCalls = new AtomicInteger();
+        final AtomicReference<String> lastEquipItemId = new AtomicReference<>();
+        final AtomicReference<String> lastEquipHand = new AtomicReference<>();
+        final AtomicReference<Boolean> lastArmorAutoBest = new AtomicReference<>();
+        final AtomicReference<String> lastArmorItemId = new AtomicReference<>();
+        final AtomicReference<String> lastDropItemId = new AtomicReference<>();
+        final AtomicReference<Integer> lastDropCount = new AtomicReference<>();
+        final AtomicReference<String> lastDropTowardPlayer = new AtomicReference<>();
+        final AtomicReference<BlockPos3i> lastChestPos = new AtomicReference<>();
+        final AtomicReference<String> lastChestAction = new AtomicReference<>();
+        final AtomicReference<String> lastChestItemId = new AtomicReference<>();
+        final AtomicReference<Integer> lastChestCount = new AtomicReference<>();
+        final AtomicReference<String> lastCraftItemId = new AtomicReference<>();
+        final AtomicReference<Integer> lastCraftCount = new AtomicReference<>();
+        final AtomicReference<Boolean> lastCraftUseNearbyTable = new AtomicReference<>();
+        final AtomicReference<ToolResult> nextEquipItemResult = new AtomicReference<>(
+            ToolResult.success("Equipped item", "{\"equipped\":true}")
+        );
+        final AtomicReference<ToolResult> nextEquipArmorResult = new AtomicReference<>(
+            ToolResult.success("Equipped armor", "{\"equipped\":true}")
+        );
+        final AtomicReference<ToolResult> nextDropItemResult = new AtomicReference<>(
+            ToolResult.success("Dropped item", "{\"dropped\":true}")
+        );
+        final AtomicReference<ToolResult> nextChestTransferResult = new AtomicReference<>(
+            ToolResult.success("Transferred item", "{\"transferred\":true}")
+        );
+        final AtomicReference<ToolResult> nextCraftResult = new AtomicReference<>(
+            ToolResult.success("Crafted item", "{\"crafted\":true}")
+        );
         final AtomicInteger executeCalls = new AtomicInteger();
         final AtomicInteger survivalExecuteCalls = new AtomicInteger();
         final AtomicInteger resumeCalls = new AtomicInteger();
@@ -786,6 +976,50 @@ class EmbeddedMcpServerTest {
             stopActionCalls.incrementAndGet();
             currentBodyStatus.set(new BodyStatusSnapshot("IDLE", "none", null, 0, 0, null, null, 0L));
             return ToolResult.success("Action stopped", "{\"stopped\":true}");
+        }
+
+        @Override
+        public ToolResult equipItem(String itemId, String hand) {
+            equipItemCalls.incrementAndGet();
+            lastEquipItemId.set(itemId);
+            lastEquipHand.set(hand);
+            return nextEquipItemResult.get();
+        }
+
+        @Override
+        public ToolResult equipArmor(boolean autoBest, String itemId) {
+            equipArmorCalls.incrementAndGet();
+            lastArmorAutoBest.set(autoBest);
+            lastArmorItemId.set(itemId);
+            return nextEquipArmorResult.get();
+        }
+
+        @Override
+        public ToolResult dropItem(String itemId, int count, String towardPlayer) {
+            dropItemCalls.incrementAndGet();
+            lastDropItemId.set(itemId);
+            lastDropCount.set(count);
+            lastDropTowardPlayer.set(towardPlayer);
+            return nextDropItemResult.get();
+        }
+
+        @Override
+        public ToolResult chestTransfer(BlockPos3i pos, String action, String itemId, int count) {
+            chestTransferCalls.incrementAndGet();
+            lastChestPos.set(pos);
+            lastChestAction.set(action);
+            lastChestItemId.set(itemId);
+            lastChestCount.set(count);
+            return nextChestTransferResult.get();
+        }
+
+        @Override
+        public ToolResult craftItem(String itemId, int count, boolean useNearbyTable) {
+            craftItemCalls.incrementAndGet();
+            lastCraftItemId.set(itemId);
+            lastCraftCount.set(count);
+            lastCraftUseNearbyTable.set(useNearbyTable);
+            return nextCraftResult.get();
         }
 
         @Override

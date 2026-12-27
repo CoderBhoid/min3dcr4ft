@@ -34,6 +34,16 @@ public interface Mine3DWorldBridge {
 
     ToolResult stopAction();
 
+    ToolResult equipItem(String itemId, String hand);
+
+    ToolResult equipArmor(boolean autoBest, String itemId);
+
+    ToolResult dropItem(String itemId, int count, String towardPlayer);
+
+    ToolResult chestTransfer(BlockPos3i pos, String action, String itemId, int count);
+
+    ToolResult craftItem(String itemId, int count, boolean useNearbyTable);
+
     BodyStatusSnapshot bodyStatus();
 
     ToolResult executeCreativeBlueprint(Blueprint blueprint, BlockPos3i anchor);
