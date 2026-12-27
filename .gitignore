@@ -40,4 +40,10 @@ Thumbs.db
 *.build.json.gz
 /mine3d/
 
+# mine3d-brain daemon
+mine3d-brain/target/
+mine3d/brain/
+mine3d-brain.toml
+.env
+
 

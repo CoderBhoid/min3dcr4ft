@@ -1,0 +1,30 @@
+mcp_url = "http://127.0.0.1:8080"
+mind_dir = "mine3d/brain"
+world_id = "auto"
+
+[system1]
+chat_debounce_ms = 1500
+idle_heartbeat_secs = 35
+busy_heartbeat_secs = 90
+threat_audio_distance = 12.0
+
+[system2]
+provider = "openai_compat" # "openai_compat" | "gemini"
+base_url = "https://openrouter.ai/api/v1"
+model = "openrouter/auto"
+api_key_env = "OPENAI_API_KEY"
+max_tool_steps = 6
+max_llm_calls_per_minute = 12
+max_chat_reply_chars = 80
+request_timeout_secs = 45
+
+# Gemini example:
+# [system2]
+# provider = "gemini"
+# base_url = "https://generativelanguage.googleapis.com/v1beta"
+# model = "gemini-2.5-flash"
+# api_key_env = "GEMINI_API_KEY"
+# max_tool_steps = 6
+# max_llm_calls_per_minute = 12
+# max_chat_reply_chars = 80
+# request_timeout_secs = 45
