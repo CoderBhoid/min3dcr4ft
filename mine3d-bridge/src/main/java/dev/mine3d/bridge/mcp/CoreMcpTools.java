@@ -154,7 +154,11 @@ public final class CoreMcpTools {
 
         Gson spatialGson = SpatialJson.createGson();
         Gson builderGson = BuilderJson.createGson();
-        ChatSafetyGuard chatGuard = new ChatSafetyGuard(config.maxChatLength(), config.allowedChatCommands());
+        ChatSafetyGuard chatGuard = new ChatSafetyGuard(
+            config.maxChatLength(),
+            config.allowedChatCommands(),
+            config.minChatIntervalMs()
+        );
 
         List<ToolDescriptor> sensorTools = List.of(
             new ToolDescriptor("get_ego_view", "Returns the current egocentric spatial view around the player.", SCHEMA_GET_EGO_VIEW.trim()),

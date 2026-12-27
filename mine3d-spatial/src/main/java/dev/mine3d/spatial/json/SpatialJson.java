@@ -2,6 +2,7 @@ package dev.mine3d.spatial.json;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.TypeAdapter;
@@ -707,12 +708,18 @@ public final class SpatialJson {
                     obj.addProperty("sender", event.sender());
                     obj.addProperty("text", event.text());
                     obj.addProperty("tick", event.tick());
+                    obj.addProperty("isSelf", event.isSelf());
                 },
-                obj -> new WorldEvent.ChatMessage(
-                    obj.get("sender").getAsString(),
-                    obj.get("text").getAsString(),
-                    obj.get("tick").getAsLong()
-                )
+                obj -> {
+                    JsonElement isSelfEl = obj.get("isSelf");
+                    boolean isSelf = isSelfEl != null && !isSelfEl.isJsonNull() && isSelfEl.getAsBoolean();
+                    return new WorldEvent.ChatMessage(
+                        obj.get("sender").getAsString(),
+                        obj.get("text").getAsString(),
+                        obj.get("tick").getAsLong(),
+                        isSelf
+                    );
+                }
             )
             .register(
                 "reflex_interrupt",
@@ -735,6 +742,48 @@ public final class SpatialJson {
                 WorldEvent.SalienceEvent.class,
                 (event, obj) -> obj.add("alert", SALIENCE_GSON.toJsonTree(event.alert(), SalienceAlert.class)),
                 obj -> new WorldEvent.SalienceEvent(SALIENCE_GSON.fromJson(obj.get("alert"), SalienceAlert.class))
+            )
+            .register(
+                "goal_completed",
+                WorldEvent.GoalCompleted.class,
+                (event, obj) -> {
+                    obj.addProperty("goalType", event.goalType());
+                    obj.addProperty("summary", event.summary());
+                    obj.addProperty("finalPos", event.finalPos().toKeyString());
+                    obj.addProperty("tick", event.tick());
+                },
+                obj -> new WorldEvent.GoalCompleted(
+                    obj.get("goalType").getAsString(),
+                    obj.get("summary").getAsString(),
+                    BlockPos3i.fromKeyString(obj.get("finalPos").getAsString()),
+                    obj.get("tick").getAsLong()
+                )
+            )
+            .register(
+                "build_completed",
+                WorldEvent.BuildCompleted.class,
+                (event, obj) -> {
+                    obj.addProperty("mode", event.mode());
+                    obj.addProperty("jobId", event.jobId());
+                    obj.addProperty("blueprintId", event.blueprintId());
+                    obj.addProperty("placedBlocks", event.placedBlocks());
+                    obj.addProperty("totalBlocks", event.totalBlocks());
+                    obj.addProperty("failedBlocks", event.failedBlocks());
+                    obj.addProperty("isUndo", event.isUndo());
+                    obj.addProperty("anchor", event.anchor().toKeyString());
+                    obj.addProperty("tick", event.tick());
+                },
+                obj -> new WorldEvent.BuildCompleted(
+                    obj.get("mode").getAsString(),
+                    obj.get("jobId").getAsString(),
+                    obj.get("blueprintId").getAsString(),
+                    obj.get("placedBlocks").getAsInt(),
+                    obj.get("totalBlocks").getAsInt(),
+                    obj.get("failedBlocks").getAsInt(),
+                    obj.get("isUndo").getAsBoolean(),
+                    BlockPos3i.fromKeyString(obj.get("anchor").getAsString()),
+                    obj.get("tick").getAsLong()
+                )
             )
             .build();
     }

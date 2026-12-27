@@ -77,15 +77,36 @@ class SpatialMemoryCodecTest {
         List<WorldEvent> events = List.of(
             new WorldEvent.AudioPing("minecraft:entity.creeper.primed", "behind", 4.5, 60L),
             new WorldEvent.DamageTaken("fall", 3.0f, 61L),
-            new WorldEvent.ChatMessage("alex", "watch out", 62L),
-            new WorldEvent.ReflexInterrupt("lava_ahead", pos, true, 63L),
-            new WorldEvent.SalienceEvent(alerts.get(1))
+            new WorldEvent.ChatMessage("alex", "watch out", 62L, false),
+            new WorldEvent.ChatMessage("mine3d", "on my way", 63L, true),
+            new WorldEvent.ReflexInterrupt("lava_ahead", pos, true, 64L),
+            new WorldEvent.SalienceEvent(alerts.get(1)),
+            new WorldEvent.GoalCompleted("travel_to", "Arrived at camp", pos, 65L),
+            new WorldEvent.BuildCompleted("survival", "job-1", "cabin-1", 95, 98, 3, false, pos, 66L)
         );
         for (WorldEvent event : events) {
             String json = gson.toJson(event, WorldEvent.class);
             assertTrue(json.contains("\"type\":\""));
             assertEquals(event, gson.fromJson(json, WorldEvent.class));
         }
+
+        String legacyChatJson = "{\"type\":\"chat_message\",\"sender\":\"steve\",\"text\":\"hi\",\"tick\":70}";
+        assertEquals(
+            new WorldEvent.ChatMessage("steve", "hi", 70L, false),
+            gson.fromJson(legacyChatJson, WorldEvent.class)
+        );
+        String goalJson = gson.toJson(
+            new WorldEvent.GoalCompleted("travel_to", "Arrived at camp", pos, 65L),
+            WorldEvent.class
+        );
+        assertTrue(goalJson.contains("\"type\":\"goal_completed\""));
+        assertTrue(goalJson.contains("\"finalPos\":\"3,64,5\""));
+        String buildJson = gson.toJson(
+            new WorldEvent.BuildCompleted("creative", "job-2", "tower-1", 40, 40, 0, true, pos, 67L),
+            WorldEvent.class
+        );
+        assertTrue(buildJson.contains("\"type\":\"build_completed\""));
+        assertTrue(buildJson.contains("\"anchor\":\"3,64,5\""));
     }
 
     @Test

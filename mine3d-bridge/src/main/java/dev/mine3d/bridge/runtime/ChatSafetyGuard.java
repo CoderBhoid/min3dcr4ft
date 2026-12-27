@@ -4,6 +4,7 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.LongSupplier;
 
 public final class ChatSafetyGuard {
     public record ValidationResult(boolean allowed, String sanitized, String reason) {
@@ -11,13 +12,31 @@ public final class ChatSafetyGuard {
 
     private final int maxLength;
     private final Set<String> allowedCommands;
+    private final long minIntervalMs;
+    private final LongSupplier clockMs;
+    private boolean hasSentChat;
+    private long lastChatSentMs;
 
     public ChatSafetyGuard(int maxLength, Set<String> allowedCommands) {
+        this(maxLength, allowedCommands, 0L, System::currentTimeMillis);
+    }
+
+    public ChatSafetyGuard(int maxLength, Set<String> allowedCommands, long minIntervalMs) {
+        this(maxLength, allowedCommands, minIntervalMs, System::currentTimeMillis);
+    }
+
+    public ChatSafetyGuard(int maxLength, Set<String> allowedCommands, long minIntervalMs, LongSupplier clockMs) {
         if (maxLength <= 0) {
             throw new IllegalArgumentException("maxLength must be > 0");
         }
+        if (minIntervalMs < 0L) {
+            throw new IllegalArgumentException("minIntervalMs must be >= 0");
+        }
         Objects.requireNonNull(allowedCommands, "allowedCommands");
+        Objects.requireNonNull(clockMs, "clockMs");
         this.maxLength = maxLength;
+        this.minIntervalMs = minIntervalMs;
+        this.clockMs = clockMs;
         Set<String> normalized = new HashSet<>();
         for (String cmd : allowedCommands) {
             String clean = normalizeCommand(cmd);
@@ -28,7 +47,7 @@ public final class ChatSafetyGuard {
         this.allowedCommands = Set.copyOf(normalized);
     }
 
-    public ValidationResult validate(String rawMessage) {
+    public synchronized ValidationResult validate(String rawMessage) {
         if (rawMessage == null) {
             return new ValidationResult(false, "", "Message must not be null");
         }
@@ -51,6 +70,19 @@ public final class ChatSafetyGuard {
             if (normalized.isEmpty() || !allowedCommands.contains(normalized)) {
                 return new ValidationResult(false, "", "Slash command not allowed: /" + normalized);
             }
+            return new ValidationResult(true, sanitized, null);
+        }
+        if (minIntervalMs > 0L) {
+            long now = clockMs.getAsLong();
+            if (hasSentChat) {
+                long elapsed = now - lastChatSentMs;
+                if (elapsed < minIntervalMs) {
+                    long remainingMs = minIntervalMs - elapsed;
+                    return new ValidationResult(false, "", "Chat cooldown active (" + remainingMs + "ms remaining)");
+                }
+            }
+            hasSentChat = true;
+            lastChatSentMs = now;
         }
         return new ValidationResult(true, sanitized, null);
     }

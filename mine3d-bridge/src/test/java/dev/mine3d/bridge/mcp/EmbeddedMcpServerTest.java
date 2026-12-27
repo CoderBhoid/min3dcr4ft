@@ -73,13 +73,13 @@ class EmbeddedMcpServerTest {
     @Test
     void rejectsNonLoopbackHostByDefault() {
         assertThrows(IllegalArgumentException.class, () -> new McpServerConfig(
-            "0.0.0.0", 0, 30, 256, 128, 64.0, true, false, 2000L, 300L, Set.of()
+            "0.0.0.0", 0, 30, 256, 128, 64.0, true, false, 2000L, 300L, Set.of(), 1500L
         ));
         assertThrows(IllegalArgumentException.class, () -> new McpServerConfig(
-            "192.168.1.50", 0, 30, 256, 128, 64.0, true, false, 2000L, 300L, Set.of()
+            "192.168.1.50", 0, 30, 256, 128, 64.0, true, false, 2000L, 300L, Set.of(), 1500L
         ));
         McpServerConfig allowed = new McpServerConfig(
-            "0.0.0.0", 0, 30, 256, 128, 64.0, true, true, 2000L, 300L, Set.of()
+            "0.0.0.0", 0, 30, 256, 128, 64.0, true, true, 2000L, 300L, Set.of(), 1500L
         );
         assertEquals("0.0.0.0", allowed.host());
     }
@@ -89,7 +89,7 @@ class EmbeddedMcpServerTest {
         FakeWorldBridge bridge = new FakeWorldBridge(schematicsDir);
         AddonRegistry registry = new AddonRegistry();
         McpServerConfig config = new McpServerConfig(
-            "127.0.0.1", 0, 50, 128, 16, 48.0, true, false, 2000L, 300L, Set.of("say")
+            "127.0.0.1", 0, 50, 128, 16, 48.0, true, false, 2000L, 300L, Set.of("say"), 1500L
         );
         BlueprintStore blueprintStore = new BlueprintStore();
         CoreMcpTools.register(registry, bridge, config, blueprintStore);
@@ -349,7 +349,7 @@ class EmbeddedMcpServerTest {
         }
 
         McpServerConfig rebindConfig = new McpServerConfig(
-            "127.0.0.1", firstPort, 2, 128, 16, 48.0, true, false, 2000L, 300L, Set.of()
+            "127.0.0.1", firstPort, 2, 128, 16, 48.0, true, false, 2000L, 300L, Set.of(), 1500L
         );
         try (EmbeddedMcpServer rebound = new EmbeddedMcpServer(rebindConfig, registry, bridge, new SseEventHub(4));
              HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()) {
@@ -371,7 +371,7 @@ class EmbeddedMcpServerTest {
         FakeWorldBridge bridge = new FakeWorldBridge(schematicsDir);
         AddonRegistry registry = new AddonRegistry();
         McpServerConfig config = new McpServerConfig(
-            "127.0.0.1", 0, 50, 128, 16, 48.0, true, false, 2000L, 300L, Set.of("say")
+            "127.0.0.1", 0, 50, 128, 16, 48.0, true, false, 2000L, 300L, Set.of("say"), 1500L
         );
         BlueprintStore blueprintStore = new BlueprintStore();
         CoreMcpTools.register(registry, bridge, config, blueprintStore);

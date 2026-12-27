@@ -18,7 +18,8 @@ public record McpServerConfig(
     boolean allowNonLoopback,
     long commandTimeoutMs,
     long sessionIdleSeconds,
-    Set<String> allowedChatCommands
+    Set<String> allowedChatCommands,
+    long minChatIntervalMs
 ) {
     public McpServerConfig {
         Objects.requireNonNull(host, "host");
@@ -31,8 +32,8 @@ public record McpServerConfig(
         if (maxRequestsPerSecond <= 0) {
             throw new IllegalArgumentException("maxRequestsPerSecond must be > 0");
         }
-        if (maxChatLength <= 0) {
-            throw new IllegalArgumentException("maxChatLength must be > 0");
+        if (maxChatLength < 1 || maxChatLength > 256) {
+            throw new IllegalArgumentException("maxChatLength must be in [1, 256], got " + maxChatLength);
         }
         if (maxLidarRays <= 0) {
             throw new IllegalArgumentException("maxLidarRays must be > 0");
@@ -45,6 +46,9 @@ public record McpServerConfig(
         }
         if (sessionIdleSeconds <= 0L) {
             throw new IllegalArgumentException("sessionIdleSeconds must be > 0");
+        }
+        if (minChatIntervalMs < 0L) {
+            throw new IllegalArgumentException("minChatIntervalMs must be >= 0");
         }
         if (!allowNonLoopback && !isLoopbackHost(host)) {
             throw new IllegalArgumentException("Non-loopback host rejected unless allowNonLoopback is true: " + host);
@@ -62,14 +66,15 @@ public record McpServerConfig(
             "127.0.0.1",
             8080,
             30,
-            256,
+            120,
             128,
             64.0,
             true,
             false,
             2000L,
             300L,
-            Set.of()
+            Set.of(),
+            1500L
         );
     }
 

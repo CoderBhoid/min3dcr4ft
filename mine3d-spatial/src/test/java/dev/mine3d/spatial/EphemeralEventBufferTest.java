@@ -17,10 +17,10 @@ class EphemeralEventBufferTest {
     @Test
     void enforcesCapacityAndPreservesFifoOrder() {
         EphemeralEventBuffer buffer = new EphemeralEventBuffer(3);
-        WorldEvent e1 = new WorldEvent.ChatMessage("a", "1", 1L);
-        WorldEvent e2 = new WorldEvent.ChatMessage("a", "2", 2L);
-        WorldEvent e3 = new WorldEvent.ChatMessage("a", "3", 3L);
-        WorldEvent e4 = new WorldEvent.ChatMessage("a", "4", 4L);
+        WorldEvent e1 = new WorldEvent.ChatMessage("a", "1", 1L, false);
+        WorldEvent e2 = new WorldEvent.ChatMessage("a", "2", 2L, false);
+        WorldEvent e3 = new WorldEvent.ChatMessage("a", "3", 3L, false);
+        WorldEvent e4 = new WorldEvent.ChatMessage("a", "4", 4L, false);
 
         buffer.push(e1);
         buffer.push(e2);
