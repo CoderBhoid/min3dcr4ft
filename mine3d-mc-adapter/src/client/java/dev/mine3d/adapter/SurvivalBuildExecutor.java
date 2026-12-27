@@ -5,6 +5,8 @@ import dev.mine3d.body.AimActionGate;
 import dev.mine3d.body.AimConfig;
 import dev.mine3d.body.AimDecision;
 import dev.mine3d.body.BodyIntent;
+import dev.mine3d.body.CellCondition;
+import dev.mine3d.body.DoorTraversal;
 import dev.mine3d.body.NativeAStarPathfinder;
 import dev.mine3d.body.PathResult;
 import dev.mine3d.body.PathingConstraints;
@@ -52,9 +54,13 @@ import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.SwingAnimation;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -107,6 +113,8 @@ public final class SurvivalBuildExecutor {
     private static final int MAX_ELEVATION_STAIR_HEIGHT = 4;
     private static final int MAX_SCAFFOLD_ATTEMPTS = 3;
     private static final int MAX_SCAFFOLD_TARGET_TICKS = 100;
+    private static final int DOOR_OPEN_WAIT_TICKS = 10;
+    private static final int MAX_DOOR_OPEN_RETRIES = 3;
 
     private final SurvivalBuildStore store;
     private final SpatialCapturePipeline capturePipeline;
@@ -165,6 +173,10 @@ public final class SurvivalBuildExecutor {
     private BlockPos3i breakingTarget;
     private int breakingTicks;
 
+    private BlockPos3i pendingDoorPos;
+    private int pendingDoorWaitTicks;
+    private int pendingDoorRetries;
+
     private BlockPos3i restockContainerPos;
     private InteractableKind restockContainerKind;
     private String restockContainerBlockId;
@@ -188,6 +200,12 @@ public final class SurvivalBuildExecutor {
 
     public boolean hasActiveBuild() {
         return active;
+    }
+
+    public BlockPos3i currentWaypoint() {
+        return !currentPath.isEmpty() && pathIndex >= 0 && pathIndex < currentPath.size()
+            ? currentPath.get(pathIndex)
+            : null;
     }
 
     public Optional<BuildProgressSnapshot> progress() {
@@ -421,12 +439,13 @@ public final class SurvivalBuildExecutor {
         }
 
         elapsedTicks++;
+        WalkabilityGrid navGrid = withOpenDoorsPassable(level, walkabilityGrid);
         Optional<BodyIntent> intent = switch (phase) {
             case PLANNING -> tickPlanning(mc, player, level, gameTime, spatialStore, eventBuffer, sseHub);
-            case RESTOCKING -> tickRestocking(mc, player, level, gameTime, walkabilityGrid, spatialStore, eventBuffer, sseHub);
-            case SCAFFOLDING -> tickScaffolding(mc, player, level, walkabilityGrid);
-            case BUILDING -> tickBuilding(mc, player, level, gameTime, walkabilityGrid, eventBuffer, sseHub);
-            case TEARDOWN -> tickTeardown(mc, player, level, gameTime, walkabilityGrid, eventBuffer, sseHub);
+            case RESTOCKING -> tickRestocking(mc, player, level, gameTime, navGrid, spatialStore, eventBuffer, sseHub);
+            case SCAFFOLDING -> tickScaffolding(mc, player, level, navGrid);
+            case BUILDING -> tickBuilding(mc, player, level, gameTime, navGrid, eventBuffer, sseHub);
+            case TEARDOWN -> tickTeardown(mc, player, level, gameTime, navGrid, eventBuffer, sseHub);
             default -> Optional.empty();
         };
         publishSnapshot();
@@ -1014,6 +1033,15 @@ public final class SurvivalBuildExecutor {
             return Optional.of(BodyIntent.IDLE);
         }
 
+        boolean doorExhausted = false;
+        if (pendingDoorPos != null) {
+            Optional<BodyIntent> doorIntent = tickOpenDoor(mc, player, level, walkabilityGrid);
+            if (doorIntent.isPresent()) {
+                return doorIntent;
+            }
+            doorExhausted = true;
+        }
+
         PlacementStep step = steps.get(stepCursor);
         if (breakingActive || wrongBlockBreakPending) {
             return continueBreakingWrongBlock(mc, player, level, step.target(), walkabilityGrid);
@@ -1172,6 +1200,23 @@ public final class SurvivalBuildExecutor {
             );
             if (move.isPresent()) {
                 return move;
+            }
+            if (!doorExhausted) {
+                BlockPos3i blockingDoor = findBlockingDoorToReach(
+                    level,
+                    walkabilityGrid,
+                    resolveStandingTile(player, walkabilityGrid),
+                    step.target(),
+                    avoidSet,
+                    STAND_REACH_DIST,
+                    preferredYaw,
+                    hitVec,
+                    losPred
+                );
+                if (blockingDoor != null) {
+                    queuePendingDoor(blockingDoor);
+                    return Optional.of(BodyIntent.IDLE);
+                }
             }
             if (!directional) {
                 SupportChoice fallback = findFallbackSupport(level, player, walkabilityGrid, step.target(), avoidSet);
@@ -1382,6 +1427,15 @@ public final class SurvivalBuildExecutor {
             return Optional.of(BodyIntent.IDLE);
         }
 
+        boolean doorExhausted = false;
+        if (pendingDoorPos != null) {
+            Optional<BodyIntent> doorIntent = tickOpenDoor(mc, player, level, walkabilityGrid);
+            if (doorIntent.isPresent()) {
+                return doorIntent;
+            }
+            doorExhausted = true;
+        }
+
         BlockPos mcPos = new BlockPos(pos.x(), pos.y(), pos.z());
         if (level.getBlockState(mcPos).isAir()) {
             scaffoldPlaced.remove(pos);
@@ -1411,6 +1465,23 @@ public final class SurvivalBuildExecutor {
             Optional<BodyIntent> move = navigateToReach(player, walkabilityGrid, pos, Set.of(pos), STAND_REACH_DIST, null, targetCenter, losPred);
             if (move.isPresent()) {
                 return move;
+            }
+            if (!doorExhausted) {
+                BlockPos3i blockingDoor = findBlockingDoorToReach(
+                    level,
+                    walkabilityGrid,
+                    resolveStandingTile(player, walkabilityGrid),
+                    pos,
+                    Set.of(pos),
+                    STAND_REACH_DIST,
+                    null,
+                    targetCenter,
+                    losPred
+                );
+                if (blockingDoor != null) {
+                    queuePendingDoor(blockingDoor);
+                    return Optional.of(BodyIntent.IDLE);
+                }
             }
             scaffoldPlaced.remove(pos);
             scaffoldTeardownCursor++;
@@ -1550,7 +1621,12 @@ public final class SurvivalBuildExecutor {
     }
 
     private void completeBuild(long gameTime, EphemeralEventBuffer eventBuffer, SseEventHub sseHub) {
-        String completedBlueprintId = blueprintId;
+        String completedJobId = jobId != null ? jobId : MODE_SURVIVAL;
+        String completedBlueprintId = blueprintId != null ? blueprintId : "unknown";
+        BlockPos3i completedAnchor = anchor != null ? anchor : new BlockPos3i(0, 0, 0);
+        int placedCount = stepCursor;
+        int totalCount = steps.size();
+        int failedCount = failedStepsCount;
         WorldId completedWorld = worldId;
         Set<CellKey> cellsToRefresh = Set.copyOf(affectedCells);
 
@@ -1569,9 +1645,15 @@ public final class SurvivalBuildExecutor {
             capturePipeline.markSectionsDirty(cellsToRefresh);
         }
         if (eventBuffer != null && sseHub != null) {
-            WorldEvent.ChatMessage event = new WorldEvent.ChatMessage(
-                "mine3d",
-                "Survival build completed: " + completedBlueprintId,
+            WorldEvent.BuildCompleted event = new WorldEvent.BuildCompleted(
+                MODE_SURVIVAL,
+                completedJobId,
+                completedBlueprintId,
+                placedCount,
+                totalCount,
+                failedCount,
+                false,
+                completedAnchor,
                 gameTime
             );
             eventBuffer.push(event);
@@ -1579,6 +1661,191 @@ public final class SurvivalBuildExecutor {
         }
         publishSnapshot();
         resetSubState();
+    }
+
+    private Optional<BodyIntent> tickOpenDoor(
+        Minecraft mc,
+        LocalPlayer player,
+        ClientLevel level,
+        WalkabilityGrid walkabilityGrid
+    ) {
+        if (pendingDoorPos == null) {
+            return Optional.empty();
+        }
+        if (!isClosedWoodenDoor(level, pendingDoorPos)) {
+            clearPendingDoor();
+            aimGate.reset();
+            clearPath();
+            return Optional.of(BodyIntent.IDLE);
+        }
+        if (pendingDoorWaitTicks > 0) {
+            pendingDoorWaitTicks--;
+            return Optional.of(BodyIntent.IDLE);
+        }
+        if (pendingDoorRetries >= MAX_DOOR_OPEN_RETRIES) {
+            clearPendingDoor();
+            aimGate.reset();
+            clearPath();
+            return Optional.empty();
+        }
+
+        BlockPos3i doorPos = pendingDoorPos;
+        Vec3 doorAim = doorAimPoint(level, doorPos);
+        LineOfSightChecker.RayCheck los = LineOfSightChecker.checkTarget(
+            level,
+            player,
+            player.getEyePosition(),
+            doorPos,
+            doorAim
+        );
+        if (player.getEyePosition().distanceTo(doorAim) > MAX_REACH_DIST || !los.clear()) {
+            aimGate.reset();
+            Predicate<BlockPos3i> losPred = c -> LineOfSightChecker.checkTarget(
+                level,
+                player,
+                LineOfSightChecker.eyePosForCandidate(c, false),
+                doorPos,
+                doorAim
+            ).clear();
+            Optional<BodyIntent> move = navigateToReach(
+                player,
+                walkabilityGrid,
+                doorPos,
+                Set.of(doorPos),
+                STAND_REACH_DIST,
+                null,
+                doorAim,
+                losPred
+            );
+            if (move.isPresent()) {
+                return move;
+            }
+            clearPendingDoor();
+            aimGate.reset();
+            clearPath();
+            return Optional.empty();
+        }
+
+        clearPath();
+        float[] targetAngles = anglesToward(player, doorAim);
+        AimDecision aim = aimGate.update(
+            "door:" + doorPos.toKeyString(),
+            player.getYRot(),
+            player.getXRot(),
+            targetAngles[0],
+            targetAngles[1],
+            aimConfig,
+            !player.isShiftKeyDown()
+        );
+        if (!aim.shouldAct()) {
+            return Optional.of(aimIntent(aim.yaw(), aim.pitch(), null, false));
+        }
+
+        if (mc.gameMode != null) {
+            LineOfSightChecker.RayCheck liveLos = LineOfSightChecker.checkTarget(
+                level,
+                player,
+                player.getEyePosition(),
+                doorPos,
+                doorAim
+            );
+            if (!liveLos.clear()) {
+                aimGate.reset();
+                return Optional.of(BodyIntent.IDLE);
+            }
+            BlockHitResult doorHit = level.clip(new ClipContext(
+                player.getEyePosition(),
+                doorAim,
+                ClipContext.Block.OUTLINE,
+                ClipContext.Fluid.NONE,
+                player
+            ));
+            Direction face = doorHit.getType() == HitResult.Type.BLOCK
+                && doorHit.getBlockPos().getX() == doorPos.x()
+                && doorHit.getBlockPos().getY() == doorPos.y()
+                && doorHit.getBlockPos().getZ() == doorPos.z()
+                ? doorHit.getDirection()
+                : selectFaceTowardPlayer(player, doorPos);
+            Vec3 hitVec = doorHit.getType() == HitResult.Type.BLOCK ? doorHit.getLocation() : doorAim;
+            boolean doorSolid = LineOfSightChecker.isSolidSupport(level, doorPos);
+            logAimAudit("door_open", doorPos, aim, player, level, doorPos, doorSolid, liveLos);
+            BlockPos mcDoorPos = new BlockPos(doorPos.x(), doorPos.y(), doorPos.z());
+            mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, new BlockHitResult(hitVec, face, mcDoorPos, false));
+            player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
+            pendingDoorWaitTicks = DOOR_OPEN_WAIT_TICKS;
+            pendingDoorRetries++;
+        }
+        return Optional.of(aimIntent(aim.yaw(), aim.pitch(), null, false));
+    }
+
+    private BlockPos3i findBlockingDoorToReach(
+        ClientLevel level,
+        WalkabilityGrid baseGrid,
+        BlockPos3i playerPos,
+        BlockPos3i target,
+        Set<BlockPos3i> avoidStandingIn,
+        double maxReach,
+        Float preferredYaw,
+        Vec3 aimPoint,
+        Predicate<BlockPos3i> hasLineOfSight
+    ) {
+        Predicate<BlockPos3i> closedWoodenDoor = pos -> isClosedWoodenDoor(level, pos);
+        WalkabilityGrid overlay = pos -> closedWoodenDoor.test(pos) ? CellCondition.AIR : baseGrid.cellAt(pos);
+        BlockPos3i standTile = findStandTile(overlay, playerPos, target, avoidStandingIn, maxReach, preferredYaw, aimPoint, hasLineOfSight);
+        if (standTile == null) {
+            return null;
+        }
+        return DoorTraversal.findFirstBlockingDoor(pathfinder, baseGrid, pathingConstraints, playerPos, standTile, closedWoodenDoor)
+            .orElse(null);
+    }
+
+    private void queuePendingDoor(BlockPos3i doorPos) {
+        pendingDoorPos = doorPos;
+        pendingDoorWaitTicks = 0;
+        pendingDoorRetries = 0;
+        aimGate.reset();
+        clearPath();
+    }
+
+    private void clearPendingDoor() {
+        pendingDoorPos = null;
+        pendingDoorWaitTicks = 0;
+        pendingDoorRetries = 0;
+    }
+
+    private WalkabilityGrid withOpenDoorsPassable(ClientLevel level, WalkabilityGrid baseGrid) {
+        return pos -> isOpenWoodenDoor(level, pos) ? CellCondition.AIR : baseGrid.cellAt(pos);
+    }
+
+    private static boolean isClosedWoodenDoor(ClientLevel level, BlockPos3i pos) {
+        if (level.isOutsideBuildHeight(pos.y()) || !level.hasChunk(pos.chunkX(), pos.chunkZ())) {
+            return false;
+        }
+        BlockState state = level.getBlockState(new BlockPos(pos.x(), pos.y(), pos.z()));
+        return state.getBlock() instanceof DoorBlock door
+            && door.type().canOpenByHand()
+            && !door.isOpen(state);
+    }
+
+    private static boolean isOpenWoodenDoor(ClientLevel level, BlockPos3i pos) {
+        if (level.isOutsideBuildHeight(pos.y()) || !level.hasChunk(pos.chunkX(), pos.chunkZ())) {
+            return false;
+        }
+        BlockState state = level.getBlockState(new BlockPos(pos.x(), pos.y(), pos.z()));
+        return state.getBlock() instanceof DoorBlock door
+            && door.type().canOpenByHand()
+            && door.isOpen(state);
+    }
+
+    private static Vec3 doorAimPoint(ClientLevel level, BlockPos3i doorPos) {
+        if (!level.isOutsideBuildHeight(doorPos.y()) && level.hasChunk(doorPos.chunkX(), doorPos.chunkZ())) {
+            BlockPos mcPos = new BlockPos(doorPos.x(), doorPos.y(), doorPos.z());
+            VoxelShape shape = level.getBlockState(mcPos).getShape(level, mcPos);
+            if (!shape.isEmpty()) {
+                return shape.bounds().getCenter().add(doorPos.x(), doorPos.y(), doorPos.z());
+            }
+        }
+        return centerOf(doorPos);
     }
 
     private Optional<BodyIntent> navigateToReach(
@@ -1965,16 +2232,22 @@ public final class SurvivalBuildExecutor {
         boolean requireFacingAlign
     ) {
         List<Integer> feetCandidates = new ArrayList<>();
+        int playerFeetY = (int) Math.floor(player.getY());
+        int minReachFeetY = (int) Math.floor(hitVec.y - LineOfSightChecker.STANDING_EYE_HEIGHT) + 1;
         if (hitVec.y > player.getY() + LineOfSightChecker.STANDING_EYE_HEIGHT - 0.1) {
-            feetCandidates.add((int) Math.floor(hitVec.y - LineOfSightChecker.STANDING_EYE_HEIGHT) + 1);
+            feetCandidates.add(minReachFeetY);
+            feetCandidates.add(minReachFeetY + 1);
         } else if (!losClear) {
-            int basePlayerY = (int) Math.floor(player.getY());
-            feetCandidates.add(basePlayerY + 1);
-            feetCandidates.add(basePlayerY + 2);
+            feetCandidates.add(playerFeetY + 1);
+            feetCandidates.add(playerFeetY + 2);
         } else if (requireFacingAlign && preferredYaw != null) {
-            feetCandidates.add(Math.max((int) Math.floor(player.getY()), (int) Math.floor(hitVec.y - LineOfSightChecker.STANDING_EYE_HEIGHT) + 1));
+            int baseNeeded = Math.max(playerFeetY, minReachFeetY);
+            feetCandidates.add(baseNeeded);
+            feetCandidates.add(baseNeeded + 1);
         } else {
-            return null;
+            int baseNeeded = Math.max(playerFeetY - 1, minReachFeetY);
+            feetCandidates.add(baseNeeded);
+            feetCandidates.add(baseNeeded + 1);
         }
         boolean sneak = isInteractableAt(level, supportPos);
         BlockPos3i playerPos = resolveStandingTile(player, grid);
@@ -2007,6 +2280,9 @@ public final class SurvivalBuildExecutor {
             int dpz = sz - playerPos.z();
             return dpx * dpx + dpz * dpz;
         }));
+        Map<BlockPos3i, Boolean> reachCache = new HashMap<>();
+        Set<BlockPos3i> failedStates = new HashSet<>();
+        int[] pathBudget = new int[]{32};
         for (int neededFeetY : feetCandidates) {
             for (int[] off : offsets) {
                 int sx = target.x() + off[0];
@@ -2031,7 +2307,7 @@ public final class SurvivalBuildExecutor {
                 }
                 List<BlockPos3i> plan = new ArrayList<>();
                 Set<BlockPos3i> visitedCols = new HashSet<>();
-                if (!collectElevationStair(level, grid, playerPos, sx, sz, neededFeetY - 1, noScaffold, visitedCols, plan)) {
+                if (!collectElevationStair(level, grid, playerPos, sx, sz, neededFeetY - 1, noScaffold, visitedCols, failedStates, reachCache, pathBudget, plan)) {
                     continue;
                 }
                 boolean blocked = false;
@@ -2084,27 +2360,38 @@ public final class SurvivalBuildExecutor {
         int topSolidY,
         Set<BlockPos3i> reserved,
         Set<BlockPos3i> visitedCols,
+        Set<BlockPos3i> failedStates,
+        Map<BlockPos3i, Boolean> reachCache,
+        int[] pathBudget,
         List<BlockPos3i> out
     ) {
+        BlockPos3i stateKey = new BlockPos3i(x, topSolidY, z);
+        if (failedStates.contains(stateKey)) {
+            return false;
+        }
         BlockPos3i colKey = new BlockPos3i(x, 0, z);
         if (!visitedCols.add(colKey)) {
             return false;
         }
         if (level.isOutsideBuildHeight(topSolidY) || !level.hasChunk(x >> 4, z >> 4)) {
+            failedStates.add(stateKey);
             return false;
         }
         if (!isAirOrReplaceable(level, new BlockPos3i(x, topSolidY + 1, z))
             || !isAirOrReplaceable(level, new BlockPos3i(x, topSolidY + 2, z))) {
+            failedStates.add(stateKey);
             return false;
         }
         int baseY = findSolidGroundY(level, x, z, topSolidY);
         if (baseY == Integer.MIN_VALUE || topSolidY - baseY > MAX_ELEVATION_STAIR_HEIGHT) {
+            failedStates.add(stateKey);
             return false;
         }
         List<BlockPos3i> column = new ArrayList<>();
         for (int y = baseY + 1; y <= topSolidY; y++) {
             BlockPos3i p = new BlockPos3i(x, y, z);
             if (reserved.contains(p)) {
+                failedStates.add(stateKey);
                 return false;
             }
             if (!LineOfSightChecker.isSolidSupport(level, p)) {
@@ -2127,7 +2414,7 @@ public final class SurvivalBuildExecutor {
             if (LineOfSightChecker.isSolidSupport(level, stepBelow)
                 && isAirOrReplaceable(level, stepHead)
                 && isAirOrReplaceable(level, stepHead2)
-                && findPathWithWaterFallback(grid, playerPos, stepHead, false) instanceof PathResult.Found) {
+                && canReachCached(grid, playerPos, stepHead, reachCache, pathBudget)) {
                 alreadyClimbable = true;
                 break;
             }
@@ -2142,7 +2429,7 @@ public final class SurvivalBuildExecutor {
                 if (LineOfSightChecker.isSolidSupport(level, adjGround)
                     && isAirOrReplaceable(level, adjHead)
                     && isAirOrReplaceable(level, adjHead2)
-                    && findPathWithWaterFallback(grid, playerPos, adjHead, false) instanceof PathResult.Found) {
+                    && canReachCached(grid, playerPos, adjHead, reachCache, pathBudget)) {
                     alreadyClimbable = true;
                     break;
                 }
@@ -2158,18 +2445,39 @@ public final class SurvivalBuildExecutor {
                 }
                 List<BlockPos3i> sub = new ArrayList<>();
                 Set<BlockPos3i> subVisited = new HashSet<>(visitedCols);
-                if (collectElevationStair(level, grid, playerPos, nx, nz, topSolidY - 1, reserved, subVisited, sub)) {
+                if (collectElevationStair(level, grid, playerPos, nx, nz, topSolidY - 1, reserved, subVisited, failedStates, reachCache, pathBudget, sub)) {
                     out.addAll(sub);
                     foundStep = true;
                     break;
                 }
             }
             if (!foundStep) {
+                failedStates.add(stateKey);
                 return false;
             }
         }
         out.addAll(column);
         return true;
+    }
+
+    private boolean canReachCached(
+        WalkabilityGrid grid,
+        BlockPos3i start,
+        BlockPos3i goal,
+        Map<BlockPos3i, Boolean> reachCache,
+        int[] pathBudget
+    ) {
+        Boolean cached = reachCache.get(goal);
+        if (cached != null) {
+            return cached;
+        }
+        if (pathBudget[0] <= 0) {
+            return false;
+        }
+        pathBudget[0]--;
+        boolean reachable = findPathWithWaterFallback(grid, start, goal, false) instanceof PathResult.Found;
+        reachCache.put(goal, reachable);
+        return reachable;
     }
 
     private static int findSolidGroundY(ClientLevel level, int x, int z, int startY) {
@@ -2535,6 +2843,7 @@ public final class SurvivalBuildExecutor {
     private void resetTransientActionState() {
         clearPath();
         aimGate.reset();
+        clearPendingDoor();
         awaitingVerify = false;
         verifyWaitTicks = 0;
         activeBuildSupportOverride = null;

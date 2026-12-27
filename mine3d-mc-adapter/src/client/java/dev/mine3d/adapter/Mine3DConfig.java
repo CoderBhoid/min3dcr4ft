@@ -34,6 +34,7 @@ public final class Mine3DConfig {
     private final int port;
     private final int maxRequestsPerSecond;
     private final int maxChatLength;
+    private final long minChatIntervalMs;
     private final int maxLidarRays;
     private final double maxLidarDistance;
     private final long scanBudgetNanos;
@@ -53,6 +54,7 @@ public final class Mine3DConfig {
         int port,
         int maxRequestsPerSecond,
         int maxChatLength,
+        long minChatIntervalMs,
         int maxLidarRays,
         double maxLidarDistance,
         long scanBudgetNanos,
@@ -71,6 +73,7 @@ public final class Mine3DConfig {
         this.port = port;
         this.maxRequestsPerSecond = maxRequestsPerSecond;
         this.maxChatLength = maxChatLength;
+        this.minChatIntervalMs = minChatIntervalMs;
         this.maxLidarRays = maxLidarRays;
         this.maxLidarDistance = maxLidarDistance;
         this.scanBudgetNanos = scanBudgetNanos;
@@ -100,7 +103,8 @@ public final class Mine3DConfig {
             "127.0.0.1",
             8080,
             30,
-            256,
+            120,
+            1500L,
             128,
             64.0,
             1_500_000L,
@@ -138,6 +142,7 @@ public final class Mine3DConfig {
                 readInt(obj, "port", defaults.port),
                 readInt(obj, "maxRequestsPerSecond", defaults.maxRequestsPerSecond),
                 readInt(obj, "maxChatLength", defaults.maxChatLength),
+                readLong(obj, "minChatIntervalMs", defaults.minChatIntervalMs),
                 readInt(obj, "maxLidarRays", defaults.maxLidarRays),
                 readDouble(obj, "maxLidarDistance", defaults.maxLidarDistance),
                 readLong(obj, "scanBudgetNanos", defaults.scanBudgetNanos),
@@ -152,6 +157,10 @@ public final class Mine3DConfig {
                 readInt(obj, "settleTicksBeforeAct", defaults.settleTicksBeforeAct),
                 readInt(obj, "postActHoldTicks", defaults.postActHoldTicks)
             );
+            if (loaded.maxChatLength < 1 || loaded.maxChatLength > 256 || loaded.minChatIntervalMs < 0L) {
+                LOGGER.warn("Invalid chat limits in {}; using defaults", file);
+                return defaults;
+            }
             loaded.toMcpServerConfig();
             if (loaded.scanBudgetNanos <= 0L || loaded.maxSectionsPerTick <= 0) {
                 LOGGER.warn("Invalid scan limits in {}; using defaults", file);
@@ -179,6 +188,7 @@ public final class Mine3DConfig {
         obj.addProperty("port", port);
         obj.addProperty("maxRequestsPerSecond", maxRequestsPerSecond);
         obj.addProperty("maxChatLength", maxChatLength);
+        obj.addProperty("minChatIntervalMs", minChatIntervalMs);
         obj.addProperty("maxLidarRays", maxLidarRays);
         obj.addProperty("maxLidarDistance", maxLidarDistance);
         obj.addProperty("scanBudgetNanos", scanBudgetNanos);
@@ -218,7 +228,8 @@ public final class Mine3DConfig {
             allowNonLoopback,
             commandTimeoutMs,
             sessionIdleSeconds,
-            Set.copyOf(allowedChatCommands)
+            Set.copyOf(allowedChatCommands),
+            minChatIntervalMs
         );
     }
 
@@ -236,6 +247,10 @@ public final class Mine3DConfig {
 
     public int maxChatLength() {
         return maxChatLength;
+    }
+
+    public long minChatIntervalMs() {
+        return minChatIntervalMs;
     }
 
     public int maxLidarRays() {

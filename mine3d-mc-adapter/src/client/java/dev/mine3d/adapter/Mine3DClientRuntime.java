@@ -38,6 +38,7 @@ import dev.mine3d.builder.Blueprint;
 import dev.mine3d.builder.CreativeBatchPlanner;
 import dev.mine3d.builder.CreativePlan;
 import dev.mine3d.spatial.BlockPos3i;
+import dev.mine3d.spatial.ChatSenderParser;
 import dev.mine3d.spatial.DimensionId;
 import dev.mine3d.spatial.EgoView;
 import dev.mine3d.spatial.EphemeralEventBuffer;
@@ -143,6 +144,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
 
     private volatile BodyStatusSnapshot latestBodyStatus = BodyStatusSnapshot.idle();
     private Goal activeGoal;
+    private Goal lastEmittedCompletedGoal;
     private float lastHealth = -1.0f;
     private Mine3DConfig config;
     private SpatialMemoryCodec codec;
@@ -199,14 +201,22 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         );
 
         CreativeBuildExecutor.INSTANCE.setCompletionListener(
-            (jobId, blueprintId, dimension, anchor, affectedCells, isUndo) -> mc.execute(() -> {
+            (jobId, blueprintId, dimension, anchor, affectedCells, isUndo, placedBlocks, totalBlocks, failedBlocks) -> mc.execute(() -> {
                 if (!worldReady.get() || mc.level == null) {
                     return;
                 }
                 capturePipeline.applyBuildTag(dimension, blueprintId, anchor, affectedCells, isUndo);
-                String summary = (isUndo ? "Undid creative build " : "Completed creative build ")
-                    + blueprintId + " (" + jobId + ")";
-                WorldEvent.ChatMessage event = new WorldEvent.ChatMessage("mine3d", summary, mc.level.getGameTime());
+                WorldEvent.BuildCompleted event = new WorldEvent.BuildCompleted(
+                    isUndo ? "creative_undo" : "creative",
+                    jobId,
+                    blueprintId,
+                    placedBlocks,
+                    totalBlocks,
+                    failedBlocks,
+                    isUndo,
+                    anchor,
+                    mc.level.getGameTime()
+                );
                 eventBuffer.push(event);
                 sseHub.publish(event);
             })
@@ -368,8 +378,14 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         BlockPos3i playerPos = BlockClassifier.toBlockPos3i(player.blockPosition());
         Facing facing = BlockClassifier.facingFromDirection(player.getDirection());
         BodyStatusInfo preStatus = bodyController.status();
-        BlockPos3i proposedNextStep = computeProposedNextStep(playerPos, facing, preStatus.currentWaypoint());
-        int proposedDropDepth = computeProposedDropDepth(level, proposedNextStep);
+        boolean buildingActive = survivalExecutor != null && survivalExecutor.hasActiveBuild();
+        BlockPos3i activeWaypoint = buildingActive ? survivalExecutor.currentWaypoint() : preStatus.currentWaypoint();
+        BlockPos3i proposedNextStep = computeProposedNextStep(playerPos, facing, activeWaypoint);
+        boolean movingHorizontallyToWaypoint = activeWaypoint != null
+            && (activeWaypoint.x() != playerPos.x() || activeWaypoint.z() != playerPos.z());
+        int proposedDropDepth = (buildingActive && (!movingHorizontallyToWaypoint || !player.onGround()))
+            ? 0
+            : computeProposedDropDepth(level, proposedNextStep);
         List<HazardProbe> localHazards = scanLocalHazards(level, playerPos, proposedNextStep);
 
         Inventory inventory = player.getInventory();
@@ -489,6 +505,20 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         }
         latestBodyStatus = toSnapshot(result.status());
 
+        if (activeGoal != null
+            && lastEmittedCompletedGoal != activeGoal
+            && (preStatus.state() == BodyState.ACTIVE || preStatus.state() == BodyState.REFLEX_OVERRIDE)
+            && result.status().state() == BodyState.COMPLETED) {
+            lastEmittedCompletedGoal = activeGoal;
+            String goalType = goalTypeName(activeGoal);
+            String summary = result.status().goalSummary() != null && !result.status().goalSummary().isBlank()
+                ? result.status().goalSummary()
+                : goalType;
+            WorldEvent.GoalCompleted event = new WorldEvent.GoalCompleted(goalType, summary, playerPos, gameTime);
+            eventBuffer.push(event);
+            sseHub.publish(event);
+        }
+
         for (BodyInterrupt interrupt : result.interrupts()) {
             BlockPos3i pos = interrupt.pos() != null ? interrupt.pos() : playerPos;
             WorldEvent.ReflexInterrupt event = new WorldEvent.ReflexInterrupt(
@@ -510,7 +540,10 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         String sender = senderProfile != null && senderProfile.name() != null && !senderProfile.name().isBlank()
             ? senderProfile.name()
             : "unknown";
-        WorldEvent.ChatMessage event = new WorldEvent.ChatMessage(sender, message.getString(), mc.level.getGameTime());
+        boolean isSelf = mc.player != null
+            && ((senderProfile != null && senderProfile.id() != null && senderProfile.id().equals(mc.player.getUUID()))
+                || sender.equalsIgnoreCase(mc.player.getGameProfile().name()));
+        WorldEvent.ChatMessage event = new WorldEvent.ChatMessage(sender, message.getString(), mc.level.getGameTime(), isSelf);
         eventBuffer.push(event);
         sseHub.publish(event);
     }
@@ -520,7 +553,9 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         if (!worldReady.get() || mc.level == null || message == null) {
             return;
         }
-        WorldEvent.ChatMessage event = new WorldEvent.ChatMessage("game", message.getString(), mc.level.getGameTime());
+        String selfName = mc.player != null ? mc.player.getGameProfile().name() : null;
+        ChatSenderParser.ParsedChat parsed = ChatSenderParser.parseGameMessage(message.getString(), selfName);
+        WorldEvent.ChatMessage event = new WorldEvent.ChatMessage(parsed.sender(), parsed.text(), mc.level.getGameTime(), parsed.isSelf());
         eventBuffer.push(event);
         sseHub.publish(event);
     }
@@ -649,6 +684,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         Minecraft mc = Minecraft.getInstance();
         Runnable stopTask = () -> {
             activeGoal = null;
+            lastEmittedCompletedGoal = null;
             bodyController.stop();
             if (survivalExecutor != null) {
                 survivalExecutor.cancel(mc);
@@ -876,6 +912,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private BodyStatusSnapshot applyGoalOnClientThread(Minecraft mc, Goal goal, boolean idleGuard) {
         long gameTime = mc.level != null ? mc.level.getGameTime() : 0L;
         activeGoal = goal;
+        lastEmittedCompletedGoal = null;
         bodyController.setGoal(goal, gameTime);
         if (idleGuard) {
             actuator.releaseAll(mc);
@@ -887,6 +924,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
 
     private void resetBodyState(Minecraft mc) {
         activeGoal = null;
+        lastEmittedCompletedGoal = null;
         bodyController.stop();
         actuator.releaseAll(mc);
         latestBodyStatus = BodyStatusSnapshot.idle();
@@ -1034,6 +1072,17 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
             case "above" -> new RelativeVec3(0, 0, 1);
             case "below" -> new RelativeVec3(0, 0, -1);
             default -> new RelativeVec3(0, 0, up);
+        };
+    }
+
+    private static String goalTypeName(Goal goal) {
+        return switch (goal) {
+            case Goal.TravelTo ignored -> "move_to";
+            case Goal.FollowEntity ignored -> "follow_entity";
+            case Goal.ExploreRadius ignored -> "explore_radius";
+            case Goal.GatherMaterials ignored -> "gather_resource";
+            case Goal.BuildBlueprint ignored -> "build_blueprint";
+            case Goal.IdleGuard ignored -> "idle_guard";
         };
     }
 

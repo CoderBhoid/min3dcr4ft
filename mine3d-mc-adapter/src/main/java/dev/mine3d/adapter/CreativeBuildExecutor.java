@@ -57,7 +57,10 @@ public final class CreativeBuildExecutor {
             DimensionId dimension,
             BlockPos3i anchor,
             Set<CellKey> affectedCells,
-            boolean isUndo
+            boolean isUndo,
+            int placedBlocks,
+            int totalBlocks,
+            int failedBlocks
         );
     }
 
@@ -266,14 +269,17 @@ public final class CreativeBuildExecutor {
                     undoStack.push(undoEntry);
                 }
             }
+            int placedBlocks = job.placedBlocks;
+            int totalBlocks = job.placements.size();
+            int failedBlocks = job.failedBlocks;
             BuildProgressSnapshot completed = new BuildProgressSnapshot(
                 job.jobId,
                 job.blueprintId,
                 job.mode,
                 "COMPLETED",
-                job.placedBlocks,
-                job.placements.size(),
-                job.failedBlocks,
+                placedBlocks,
+                totalBlocks,
+                failedBlocks,
                 job.elapsedTicks,
                 mspt,
                 job.lastError,
@@ -294,7 +300,10 @@ public final class CreativeBuildExecutor {
                     job.dimension,
                     job.anchor,
                     job.affectedCells,
-                    job.isUndo
+                    job.isUndo,
+                    placedBlocks,
+                    totalBlocks,
+                    failedBlocks
                 );
             }
             return;
