@@ -119,6 +119,8 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private static final int MAX_DROP_DEPTH = 8;
     private static final int TARGET_FIND_RADIUS = 16;
     private static final int MAX_TARGET_BLOCKS = 64;
+    private static final long DROP_ITEM_TIMEOUT_MS = 10_000L;
+    private static final long INTERACTION_TIMEOUT_MS = 30_000L;
     private static final double MAX_LOOK_STEP_DEGREES = 20.0;
 
     private final SpatialMemoryStore spatialStore = new SpatialMemoryStore();
@@ -127,6 +129,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private final AddonRegistry addonRegistry = new AddonRegistry();
     private final BlueprintStore blueprintStore = new BlueprintStore();
     private final ClientCommandQueue commandQueue = new ClientCommandQueue();
+    private final SafetyReflexConfig reflexConfig = SafetyReflexConfig.defaults();
     private AutonomousBodyController bodyController = new AutonomousBodyController();
     private final ClientInputActuator actuator = new ClientInputActuator();
     private final BlockClassifier bodyClassifier = new BlockClassifier();
@@ -152,6 +155,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private SpatialCapturePipeline capturePipeline;
     private ContainerSyncTracker containerTracker;
     private SurvivalBuildExecutor survivalExecutor;
+    private SurvivalInteractionRunner interactionRunner;
     private EmbeddedMcpServer mcpServer;
     private boolean started;
     private long tickCounter;
@@ -167,7 +171,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         config = Mine3DConfig.loadOrCreate(configDir);
         AimConfig aimConfig = config.toAimConfig();
         bodyController = new AutonomousBodyController(
-            new SafetyReflexEngine(SafetyReflexConfig.defaults()),
+            new SafetyReflexEngine(reflexConfig),
             new NativeAStarPathfinder(),
             PathingConstraints.defaults(),
             StuckWatchdog.defaults(),
@@ -199,6 +203,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
             containerTracker,
             aimConfig
         );
+        interactionRunner = new SurvivalInteractionRunner(containerTracker, aimConfig);
 
         CreativeBuildExecutor.INSTANCE.setCompletionListener(
             (jobId, blueprintId, dimension, anchor, affectedCells, isUndo, placedBlocks, totalBlocks, failedBlocks) -> mc.execute(() -> {
@@ -309,6 +314,9 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         if (survivalExecutor != null) {
             survivalExecutor.saveForDisconnect(mc);
         }
+        if (interactionRunner != null) {
+            interactionRunner.cancel(mc);
+        }
         CreativeBuildExecutor.INSTANCE.clearForDisconnect();
         resetBodyState(mc);
         commandQueue.failAllPending("Disconnected from world");
@@ -417,6 +425,13 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
             }
         }
 
+        if (foodHotbarSlot == null
+            && (player.getFoodData().getFoodLevel() <= reflexConfig.autoEatFoodThreshold()
+                || currentHealth <= reflexConfig.autoEatHealthThreshold())
+            && player.containerMenu == player.inventoryMenu) {
+            foodHotbarSlot = InventoryOps.ensureFoodInHotbar(mc, player, -1);
+        }
+
         boolean hasShield = player.getMainHandItem().getItem() == Items.SHIELD
             || player.getOffhandItem().getItem() == Items.SHIELD;
         boolean hasFeatherFalling = hasFeatherFallingBoots(player);
@@ -489,6 +504,9 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
             if (survivalExecutor != null) {
                 survivalExecutor.onReflexPreempt(mc);
             }
+            if (interactionRunner != null) {
+                interactionRunner.onReflexPreempt(mc);
+            }
             actuator.apply(mc, result.intent());
         } else if (survivalExecutor != null && survivalExecutor.hasActiveBuild()) {
             Optional<BodyIntent> buildIntent = survivalExecutor.tick(
@@ -500,6 +518,16 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
                 sseHub
             );
             actuator.apply(mc, buildIntent.orElse(BodyIntent.IDLE));
+        } else if (interactionRunner != null && interactionRunner.hasActiveJob()) {
+            Optional<BodyIntent> interactIntent = interactionRunner.tick(
+                mc,
+                gameTime,
+                walkabilityGrid,
+                spatialStore,
+                eventBuffer,
+                sseHub
+            );
+            actuator.apply(mc, interactIntent.orElse(BodyIntent.IDLE));
         } else {
             actuator.apply(mc, result.intent());
         }
@@ -689,6 +717,9 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
             if (survivalExecutor != null) {
                 survivalExecutor.cancel(mc);
             }
+            if (interactionRunner != null) {
+                interactionRunner.cancel(mc);
+            }
             actuator.releaseAll(mc);
             latestBodyStatus = BodyStatusSnapshot.idle();
         };
@@ -720,6 +751,108 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         JsonObject payload = bodyStatusJson(latestBodyStatus);
         payload.addProperty("stopped", true);
         return ToolResult.success("Action stopped", payload.toString());
+    }
+
+    @Override
+    public ToolResult equipItem(String itemId, String hand) {
+        return runOnClientThread("Equip item", mc -> InventoryOps.equipItem(mc, mc.player, itemId, hand));
+    }
+
+    @Override
+    public ToolResult equipArmor(boolean autoBest, String itemId) {
+        return runOnClientThread("Equip armor", mc -> InventoryOps.equipArmor(mc, mc.player, autoBest, itemId));
+    }
+
+    @Override
+    public ToolResult dropItem(String itemId, int count, String towardPlayer) {
+        return runAsyncInteraction(
+            "Drop item",
+            DROP_ITEM_TIMEOUT_MS,
+            mc -> interactionRunner.startDropItem(mc, itemId, count, towardPlayer)
+        );
+    }
+
+    @Override
+    public ToolResult chestTransfer(BlockPos3i pos, String action, String itemId, int count) {
+        return runAsyncInteraction(
+            "Chest transfer",
+            INTERACTION_TIMEOUT_MS,
+            mc -> interactionRunner.startChestTransfer(mc, pos, action, itemId, count)
+        );
+    }
+
+    @Override
+    public ToolResult craftItem(String itemId, int count, boolean useNearbyTable) {
+        return runAsyncInteraction(
+            "Craft item",
+            INTERACTION_TIMEOUT_MS,
+            mc -> interactionRunner.startCraftItem(mc, spatialStore, itemId, count, useNearbyTable)
+        );
+    }
+
+    private ToolResult runAsyncInteraction(
+        String label,
+        long timeoutMs,
+        Function<Minecraft, CompletableFuture<ToolResult>> starter
+    ) {
+        if (!worldReady.get() || interactionRunner == null) {
+            return ToolResult.failure("World is not ready", "WORLD_NOT_READY");
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.isSameThread()) {
+            return ToolResult.failure("Cannot block client thread awaiting " + label, "CLIENT_THREAD_BLOCKED");
+        }
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        CompletableFuture<CompletableFuture<ToolResult>> startFuture = commandQueue.submit(() -> {
+            Minecraft client = Minecraft.getInstance();
+            if (!worldReady.get() || client.player == null || client.level == null) {
+                return CompletableFuture.completedFuture(ToolResult.failure("World is not ready", "WORLD_NOT_READY"));
+            }
+            if (survivalExecutor != null && survivalExecutor.hasActiveBuild()) {
+                return CompletableFuture.completedFuture(
+                    ToolResult.failure("A survival build is currently active", "BUSY_WITH_BUILD")
+                );
+            }
+            return starter.apply(client);
+        });
+        CompletableFuture<ToolResult> jobFuture;
+        try {
+            long startWaitMs = Math.max(1L, Math.min(
+                config != null ? config.commandTimeoutMs() : DISCONNECT_DRAIN_TIMEOUT_MS,
+                TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+            ));
+            jobFuture = startFuture.get(startWaitMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            startFuture.cancel(false);
+            return ToolResult.failure(label + " timed out starting", "TIMEOUT");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            startFuture.cancel(false);
+            return ToolResult.failure(label + " interrupted", "INTERRUPTED");
+        } catch (ExecutionException e) {
+            return ToolResult.failure(label + " failed: " + e.getCause().getMessage(), "INTERACTION_FAILED");
+        }
+        try {
+            long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+            return jobFuture.get(remainingMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            mc.execute(() -> {
+                if (interactionRunner != null) {
+                    interactionRunner.cancel(mc);
+                }
+            });
+            return ToolResult.failure(label + " timed out", "TIMEOUT");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            mc.execute(() -> {
+                if (interactionRunner != null) {
+                    interactionRunner.cancel(mc);
+                }
+            });
+            return ToolResult.failure(label + " interrupted", "INTERRUPTED");
+        } catch (ExecutionException e) {
+            return ToolResult.failure(label + " failed: " + e.getCause().getMessage(), "INTERACTION_FAILED");
+        }
     }
 
     @Override

@@ -1492,7 +1492,7 @@ public final class SurvivalBuildExecutor {
 
         clearPath();
         float[] angles = anglesToward(player, targetCenter);
-        return continueBreakingBlock(mc, level, player, pos, angles[0], angles[1], "teardown_break");
+        return continueBreakingBlock(mc, level, player, pos, angles[0], angles[1], "teardown_break", -1);
     }
 
     private Optional<BodyIntent> beginBreakingBlock(
@@ -1536,7 +1536,20 @@ public final class SurvivalBuildExecutor {
         }
         clearPath();
         float[] angles = anglesToward(player, targetCenter);
-        return continueBreakingBlock(mc, level, player, target, angles[0], angles[1], "wrong_block_break");
+        int protectedSlot = -1;
+        if (stepCursor >= 0 && stepCursor < steps.size()) {
+            String activeItemId = steps.get(stepCursor).state().baseItemId();
+            Inventory inv = player.getInventory();
+            int hotbarSize = Inventory.getSelectionSize();
+            for (int i = 0; i < hotbarSize; i++) {
+                ItemStack stack = inv.getItem(i);
+                if (!stack.isEmpty() && classifier.itemId(stack.getItem()).equals(activeItemId)) {
+                    protectedSlot = i;
+                    break;
+                }
+            }
+        }
+        return continueBreakingBlock(mc, level, player, target, angles[0], angles[1], "wrong_block_break", protectedSlot);
     }
 
     private Optional<BodyIntent> continueBreakingBlock(
@@ -1546,7 +1559,8 @@ public final class SurvivalBuildExecutor {
         BlockPos3i target,
         float targetYaw,
         float targetPitch,
-        String auditKind
+        String auditKind,
+        int protectedHotbarSlot
     ) {
         if (mc.gameMode == null) {
             return Optional.of(BodyIntent.IDLE);
@@ -1557,6 +1571,7 @@ public final class SurvivalBuildExecutor {
             if (breakingActive) {
                 stopActiveBreak(mc);
             }
+            InventoryOps.selectBestToolAndSwap(mc, player, level, mcPos, protectedHotbarSlot);
             AimDecision aim = aimGate.update(
                 "break:" + auditKind + ":" + target.toKeyString(),
                 player.getYRot(),

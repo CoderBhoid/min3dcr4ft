@@ -84,6 +84,7 @@ final class ClientInputActuator {
                         mc.options.keyAttack.setDown(false);
                         return;
                     }
+                    InventoryOps.selectBestToolAndSwap(mc, player, mc.level, pos, -1);
                     mc.gameMode.startDestroyBlock(pos, face);
                     player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
                     breakingPos = pos;
