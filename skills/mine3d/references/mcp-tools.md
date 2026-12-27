@@ -2,7 +2,7 @@
 
 Endpoint: `POST http://127.0.0.1:8080/mcp` with `Content-Type: application/json` and `Mcp-Session-Id: <id>`.
 
-All 22 tools registered in `CoreMcpTools.java`:
+All 27 tools registered in `CoreMcpTools.java`:
 
 ## Sensor Tools (9)
 
@@ -18,7 +18,7 @@ All 22 tools registered in `CoreMcpTools.java`:
 | `get_body_status` | `{}` | Autonomous body state, active goal summary, waypoint, path length, replans, active reflex. |
 | `get_build_progress` | `{}` | Job ID, blueprint ID, mode, state, placed/total/failed counts, elapsedTicks, serverMspt, lastError, undoStackDepth. |
 
-## Action Tools (13)
+## Action Tools (18)
 
 | Tool | Arguments | Purpose |
 | --- | --- | --- |
@@ -26,8 +26,13 @@ All 22 tools registered in `CoreMcpTools.java`:
 | `move_to` | `x`*, `y`*, `z`*, `arrival_radius` | Autonomous 3D A* travel with safety reflexes. |
 | `follow_entity` | `entity_id`*, `distance` | Follow a visible entity UUID. |
 | `explore_radius` | `radius`* (`1..128`), `center` (`{x,y,z}`) | Explore outward from center using expanding compass legs. |
-| `gather_resource` | `item_id`*, `count` (`1..256`) | Locate, aim-gate, mine, and collect matching blocks. |
-| `stop_action` | `{}` | Cancel active body goal or Survival build and release all inputs. |
+| `gather_resource` | `item_id`*, `count` (`1..256`) | Locate, auto-equip best tool, aim-gate, mine, and collect matching blocks. |
+| `stop_action` | `{}` | Cancel active body goal, Survival build, or interaction and release all inputs. |
+| `equip_item` | `item_id`*, `hand` (`"main"` \| `"offhand"`) | Select/swap a matching item into the main hotbar slot or offhand (`45`). |
+| `equip_armor` | `auto_best` (`bool`, default `true`), `item_id` | Auto-equip strongest armor or a specific piece into `HEAD`/`CHEST`/`LEGS`/`FEET` without losing worn gear. |
+| `drop_item` | `item_id`*, `count` (`1..2304`, default `1`), `toward_player` | Turn smoothly toward an optional visible player and drop the exact count via `ContainerInput.THROW`. |
+| `chest_transfer` | `pos`* (`{x,y,z}`), `action`* (`"take"` \| `"store"`), `item_id`*, `count`* (`1..2304`) | Navigate into clear LOS, open container via `AimActionGate`, transfer up to `count` with paced clicks, sync `CONTENTS_CHANGED`, and close. |
+| `craft_item` | `item_id`*, `count` (`1..256`, default `1`), `use_nearby_table` (`bool`, default `true`) | Plan and craft 2x2 inventory or 3x3 crafting-table recipes (40 core recipes), returning `MISSING_INGREDIENTS` or `CRAFTING_TABLE_REQUIRED` on shortfalls. |
 | `plan_blueprint` | `ops`*, `id`, `name` | Compile `GeometryOp` DSL ops into a cached blueprint + material manifest. |
 | `build_macro_castle` | `style`, `width` (`9..65`), `depth` (`9..65`), `wall_height` (`4..24`), `tower_count` (`0..8`), `keep_floors` (`1..6`), `palette`, `anchor`, `use_flat_site`, `execute`, `mode` | Parametric castle generator and optional immediate executor. |
 | `execute_blueprint` | `blueprint_id`*, `anchor` (`{x,y,z}`), `mode` (`"creative"` \| `"survival"`) | Run cached blueprint in tick-batched Creative mode or autonomous Survival mode. |

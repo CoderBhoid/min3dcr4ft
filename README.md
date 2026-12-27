@@ -7,7 +7,7 @@ Four of the five modules contain zero `net.minecraft.*` or `net.fabricmc.*` impo
 ```text
 Stack: Java 25 | Minecraft 26.4.1 | Fabric Loom 1.19.7 | Fabric Loader 0.20.1 | Fabric API 0.170.1+26.4.1
 Bridge: HTTP/1.1 MCP 2025-03-26 on 127.0.0.1:8080/mcp + SSE on /mcp/sse + probe on /health
-Tools:  22 built-in MCP tools (9 sensor, 13 action) | 18 GeometryOp DSL ops | 4 Addon SPI interfaces
+Tools:  27 built-in MCP tools (9 sensor, 18 action) | 18 GeometryOp DSL ops | 4 Addon SPI interfaces
 ```
 
 Quick jumps: [Getting Started](#getting-started) | [Architecture](#architecture) | [Config](#configuration-configmine3djson) | [Modules](#module-by-module-deep-dive) | [MCP Playground](#interactive-mcp-quickstart-and-tool-reference) | [Benchmarks & War Stories](#testing-benchmarks-and-war-stories) | [SMP Deployment](#smp-and-multiplayer-deployment) | [Troubleshooting](#troubleshooting)
@@ -732,7 +732,7 @@ Registered in [CoreMcpTools.java](mine3d-bridge/src/main/java/dev/mine3d/bridge/
 ### Action Tools (13)
 
 <details open>
-<summary><b>Expand all 13 action tools</b></summary>
+<summary><b>Expand all 18 action tools</b></summary>
 
 | Tool | Arguments | Output / Purpose |
 | --- | --- | --- |
@@ -740,7 +740,12 @@ Registered in [CoreMcpTools.java](mine3d-bridge/src/main/java/dev/mine3d/bridge/
 | `move_to` | `x`*, `y`*, `z`*, `arrival_radius` | Autonomous 3D A* travel with `Safety > Goal` reflexes. |
 | `follow_entity` | `entity_id`*, `distance` | Tracks a visible entity UUID from `get_ego_view`. |
 | `explore_radius` | `radius`* (`1..128`), `center` (`{x,y,z}`) | Explores outward in expanding compass legs. |
-| `gather_resource` | `item_id`*, `count` (`1..256`) | Locates nearby matching blocks, navigates, aim-gates, checks LOS in `ClientInputActuator`, mines, and collects. |
+| `gather_resource` | `item_id`*, `count` (`1..256`) | Locates nearby matching blocks, auto-equips best tool via `BestToolSelector`, navigates, aim-gates, checks LOS in `ClientInputActuator`, mines, and collects. |
+| `equip_item` | `item_id`*, `hand` (`"main"` \| `"offhand"`) | Selects or swaps a matching item into the main hotbar slot or offhand (`45`). |
+| `equip_armor` | `auto_best` (`bool`, default `true`), `item_id` | Ranks armor via `DataComponents.EQUIPPABLE` and `ItemAttributeModifiers` and swaps safely without losing worn gear. |
+| `drop_item` | `item_id`*, `count` (`1..2304`, default `1`), `toward_player` | Turns smoothly toward an optional visible player and drops the exact count via `ContainerInput.THROW`. |
+| `chest_transfer` | `pos`* (`{x,y,z}`), `action`* (`"take"` \| `"store"`), `item_id`*, `count`* (`1..2304`) | Navigates into clear LOS, opens container via `AimActionGate`, transfers with paced clicks, syncs `CONTENTS_CHANGED`, and closes. |
+| `craft_item` | `item_id`*, `count` (`1..256`, default `1`), `use_nearby_table` (`bool`, default `true`) | Plans and crafts 2x2 inventory or 3x3 crafting-table recipes (40 core recipes), returning `MISSING_INGREDIENTS` or `CRAFTING_TABLE_REQUIRED` on shortfalls. |
 | `stop_action` | `{}` | Cancels active body goal or Survival build and releases all virtual movement/attack inputs. |
 | `plan_blueprint` | `ops`*, `id`, `name` | Compiles `GeometryOp` DSL ops into a cached blueprint and returns its bounds and `MaterialManifest`. |
 | `build_macro_castle` | `style`, `width` (`9..65`), `depth` (`9..65`), `wall_height` (`4..24`), `tower_count` (`0..8`), `keep_floors` (`1..6`), `palette`, `anchor`, `use_flat_site`, `execute`, `mode` | Parametric castle generator and optional immediate Creative or Survival executor. |
@@ -838,7 +843,7 @@ Supported providers:
 ### Runtime Architecture
 
 - **System 1 gate (`src/system1.rs`)**: drops `ChatMessage` events with `isSelf: true`, drops blank chat and non-threatening audio pings, debounces multi-line player chat bursts (`chat_debounce_ms = 1500`), wakes immediately on damage, threatening audio (`<= threat_audio_distance`), `goal_completed`, `build_completed`, `reflex_interrupt`, and key salience alerts, and runs an adaptive heartbeat (`35s` idle, `90s` busy).
-- **System 2 loop (`src/daemon.rs`, `src/llm.rs`)**: pulls compact `get_ego_view`, `get_body_status`, and buffered events, executes up to `max_tool_steps` (`6`) calling Mine3D's 22 MCP tools plus 3 internal mind tools (`update_agenda`, `append_journal`, `update_social_note`), trims outgoing `send_chat` replies to single-line lowercase `<= 80` chars, and enforces a rolling 60s `max_llm_calls_per_minute` circuit breaker.
+- **System 2 loop (`src/daemon.rs`, `src/llm.rs`)**: pulls compact `get_ego_view`, `get_body_status`, and buffered events, executes up to `max_tool_steps` (`6`) calling Mine3D's 27 discovered MCP tools plus 3 internal mind tools (`update_agenda`, `append_journal`, `update_social_note`), trims outgoing `send_chat` replies to single-line lowercase `<= 80` chars, and enforces a rolling 60s `max_llm_calls_per_minute` circuit breaker.
 - **Persistent mind files (`src/mind.rs`)**: stored atomically per `world_id` under `mine3d/brain/<world_id>/` (gitignored): `persona.md`, `agenda.json`, `journal.md` (auto-trimmed to last `20` entries), and `social.json`.
 - **Clean shutdown**: on `SIGINT` or `SIGTERM`, saves mind state, calls `stop_action`, and sends `DELETE /mcp` so `pauseOnLostFocus` restores cleanly.
 

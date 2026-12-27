@@ -63,7 +63,7 @@ Expected JSON: `{"ok":true,"worldReady":true,"activeSessions":0,"port":8080}`.
    ```json
    {"jsonrpc": "2.0", "method": "notifications/initialized"}
    ```
-4. Call `tools/list` once to inspect the 22 registered tools and schemas.
+4. Call `tools/list` once to inspect the 27 registered tools and schemas.
 
 ### 2. Subscribe or Poll Events
 - **Streaming:** Open `GET http://127.0.0.1:8080/mcp/sse` (`Accept: text/event-stream`). Listen for `event: ready` followed by `event: world_event` JSON frames (`audio_ping`, `damage_taken`, `chat_message` with `isSelf`, `reflex_interrupt`, `salience_event`, `goal_completed`, `build_completed`), plus `: keepalive` comments every 15s.
@@ -77,12 +77,19 @@ Expected JSON: `{"ok":true,"worldReady":true,"activeSessions":0,"port":8080}`.
 - Call `lidar_scan` for precise raycast distances/normals and `find_flat_site` before placing structures.
 - Tag useful locations (`main_base`, `storage_room`, `oak_farm`) with `tag_landmark`.
 
-### 4. Navigate & Survive
+### 4. Navigate, Manage Inventory & Survive
 Issue high-level goals instead of per-tick keypresses:
 - `move_to`: pathfind to `[x, y, z]` (optional `arrival_radius`).
 - `explore_radius`: walk expanding rings around a center coordinate.
-- `gather_resource`: locate, walk to, aim, mine, and collect `item_id` up to `count`.
+- `gather_resource`: locate, auto-equip best tool, walk to, aim, mine, and collect `item_id` up to `count`.
 - `follow_entity`: track an entity UUID from `get_ego_view` at `distance`.
+- Automatic survival helpers run at tick speed: `BestToolSelector` equips the best shovel/pickaxe/axe (swapping from backpack `9..35` when needed and avoiding damageable tools on zero-hardness blocks like grass/flowers), and auto-eat swaps food from main inventory into the hotbar when hunger or health drops.
+- Inventory, gear, chest, and crafting tools:
+  - `equip_item`: equip `item_id` in `"main"` or `"offhand"`.
+  - `equip_armor`: auto-equip strongest armor (`auto_best: true`) or a specific piece without losing previously worn gear.
+  - `drop_item`: optionally turn toward `toward_player` and drop exact `count` via `ContainerInput.THROW`.
+  - `chest_transfer`: walk into clear LOS, open container via `AimActionGate`, transfer (`"take"` | `"store"`) up to `count`, sync `CONTENTS_CHANGED`, and close.
+  - `craft_item`: plan and craft 2x2 inventory or 3x3 crafting-table recipes (40 core recipes), failing cleanly with `MISSING_INGREDIENTS` or `CRAFTING_TABLE_REQUIRED`.
 - Monitor progress with `get_body_status` and `get_inventory_and_status`.
 
 ### 5. Build (Creative or Survival)
