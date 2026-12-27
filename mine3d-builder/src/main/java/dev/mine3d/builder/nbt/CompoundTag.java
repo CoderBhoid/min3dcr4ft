@@ -50,6 +50,14 @@ public record CompoundTag(Map<String, NbtTag> entries) implements NbtTag {
         return require(key, IntArrayTag.class).value();
     }
 
+    public long[] getLongArray(String key) {
+        return require(key, LongArrayTag.class).value();
+    }
+
+    public ListTag getList(String key) {
+        return require(key, ListTag.class);
+    }
+
     public CompoundTag getCompound(String key) {
         return require(key, CompoundTag.class);
     }

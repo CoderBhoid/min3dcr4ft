@@ -34,7 +34,8 @@ crash-reports/
 Thumbs.db
 
 # Local agent memory & runtime data
-.aif/
+/.aif/
 *.spatial.json.gz
-mine3d/
+/mine3d/
+
 

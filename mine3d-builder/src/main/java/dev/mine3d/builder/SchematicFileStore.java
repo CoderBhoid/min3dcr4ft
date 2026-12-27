@@ -1,6 +1,7 @@
 package dev.mine3d.builder;
 
 import dev.mine3d.builder.json.JsonBlueprintCodec;
+import dev.mine3d.builder.litematic.LitematicCodec;
 import dev.mine3d.builder.schem.SpongeSchemCodec;
 
 import java.io.IOException;
@@ -45,6 +46,7 @@ public final class SchematicFileStore {
         defaults.put("json", new JsonBlueprintCodec());
         defaults.put("schem_v2", SpongeSchemCodec.v2());
         defaults.put("schem_v3", SpongeSchemCodec.v3());
+        defaults.put("litematic", new LitematicCodec());
         return defaults;
     }
 
@@ -128,6 +130,11 @@ public final class SchematicFileStore {
                 byte[] data = Files.readAllBytes(target);
                 return SpongeSchemCodec.decodeAuto(data);
             }
+            if (lower.endsWith(".litematic")) {
+                byte[] data = Files.readAllBytes(target);
+                BlueprintCodec litematicCodec = codecs.getOrDefault("litematic", new LitematicCodec());
+                return litematicCodec.decode(data);
+            }
             throw new IllegalArgumentException("Unsupported schematic extension for auto-load: " + filename);
         }
         BlueprintCodec codec = codecs.get(formatOrAuto);
@@ -154,7 +161,7 @@ public final class SchematicFileStore {
     private static String normalizeFilenameForSave(String filename, String format) {
         String lower = filename.toLowerCase(Locale.ROOT);
         String expectedExt = expectedExtension(format);
-        if (lower.endsWith(".json") || lower.endsWith(".schem")) {
+        if (hasSupportedExtension(filename)) {
             if (expectedExt != null && !lower.endsWith(expectedExt)) {
                 throw new IllegalArgumentException("Extension does not match format '" + format + "': " + filename);
             }
@@ -164,7 +171,7 @@ public final class SchematicFileStore {
             throw new IllegalArgumentException("Unsupported schematic extension: " + filename);
         }
         if (expectedExt == null) {
-            throw new IllegalArgumentException("Explicit .json or .schem extension required for format: " + format);
+            throw new IllegalArgumentException("Explicit .json, .schem, or .litematic extension required for format: " + format);
         }
         return filename + expectedExt;
     }
@@ -173,12 +180,13 @@ public final class SchematicFileStore {
         return switch (format) {
             case "json" -> ".json";
             case "schem_v2", "schem_v3" -> ".schem";
+            case "litematic" -> ".litematic";
             default -> null;
         };
     }
 
     private static boolean hasSupportedExtension(String name) {
         String lower = name.toLowerCase(Locale.ROOT);
-        return lower.endsWith(".json") || lower.endsWith(".schem");
+        return lower.endsWith(".json") || lower.endsWith(".schem") || lower.endsWith(".litematic");
     }
 }
