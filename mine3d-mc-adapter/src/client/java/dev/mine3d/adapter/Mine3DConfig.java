@@ -8,6 +8,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import dev.mine3d.body.AimConfig;
+import dev.mine3d.body.BridgeMode;
 import dev.mine3d.bridge.mcp.McpServerConfig;
 import dev.mine3d.bridge.runtime.ChatSafetyGuard;
 import org.slf4j.Logger;
@@ -21,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 
@@ -29,6 +31,22 @@ public final class Mine3DConfig {
     private static final Gson PRETTY_GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
 
     public static final String FILE_NAME = "mine3d.json";
+    private static final String DEFAULT_BRIDGE_STYLE = "ninja";
+    private static final int DEFAULT_BRIDGE_HUMAN_JITTER_TICKS = 1;
+    private static final int MAX_BRIDGE_HUMAN_JITTER_TICKS = 5;
+    private static final List<String> DEFAULT_BRIDGE_BLOCK_WHITELIST = List.of(
+        "minecraft:cobblestone",
+        "minecraft:cobbled_deepslate",
+        "minecraft:dirt",
+        "minecraft:stone",
+        "minecraft:netherrack",
+        "minecraft:oak_planks",
+        "minecraft:spruce_planks",
+        "minecraft:birch_planks",
+        "minecraft:andesite",
+        "minecraft:diorite",
+        "minecraft:granite"
+    );
 
     private final String host;
     private final int port;
@@ -48,6 +66,11 @@ public final class Mine3DConfig {
     private final double aimToleranceDegrees;
     private final int settleTicksBeforeAct;
     private final int postActHoldTicks;
+    private final boolean parkourEnabled;
+    private final boolean bridgingEnabled;
+    private final String bridgeStyle;
+    private final int bridgeHumanJitterTicks;
+    private final List<String> bridgeBlockWhitelist;
 
     public Mine3DConfig(
         String host,
@@ -68,6 +91,58 @@ public final class Mine3DConfig {
         double aimToleranceDegrees,
         int settleTicksBeforeAct,
         int postActHoldTicks
+    ) {
+        this(
+            host,
+            port,
+            maxRequestsPerSecond,
+            maxChatLength,
+            minChatIntervalMs,
+            maxLidarRays,
+            maxLidarDistance,
+            scanBudgetNanos,
+            maxSectionsPerTick,
+            autoDisablePauseOnLostFocus,
+            allowNonLoopback,
+            commandTimeoutMs,
+            sessionIdleSeconds,
+            allowedChatCommands,
+            naturalLookEnabled,
+            aimToleranceDegrees,
+            settleTicksBeforeAct,
+            postActHoldTicks,
+            true,
+            true,
+            DEFAULT_BRIDGE_STYLE,
+            DEFAULT_BRIDGE_HUMAN_JITTER_TICKS,
+            DEFAULT_BRIDGE_BLOCK_WHITELIST
+        );
+    }
+
+    public Mine3DConfig(
+        String host,
+        int port,
+        int maxRequestsPerSecond,
+        int maxChatLength,
+        long minChatIntervalMs,
+        int maxLidarRays,
+        double maxLidarDistance,
+        long scanBudgetNanos,
+        int maxSectionsPerTick,
+        boolean autoDisablePauseOnLostFocus,
+        boolean allowNonLoopback,
+        long commandTimeoutMs,
+        long sessionIdleSeconds,
+        List<String> allowedChatCommands,
+        boolean naturalLookEnabled,
+        double aimToleranceDegrees,
+        int settleTicksBeforeAct,
+        int postActHoldTicks,
+        boolean parkourEnabled,
+        boolean bridgingEnabled,
+        String bridgeStyle,
+        int bridgeHumanJitterTicks,
+        List<String> bridgeBlockWhitelist
     ) {
         this.host = Objects.requireNonNull(host, "host");
         this.port = port;
@@ -96,6 +171,18 @@ public final class Mine3DConfig {
         this.aimToleranceDegrees = aimToleranceDegrees;
         this.settleTicksBeforeAct = settleTicksBeforeAct;
         this.postActHoldTicks = postActHoldTicks;
+        this.parkourEnabled = parkourEnabled;
+        this.bridgingEnabled = bridgingEnabled;
+        this.bridgeStyle = Objects.requireNonNull(bridgeStyle, "bridgeStyle").trim().toLowerCase(Locale.ROOT);
+        this.bridgeHumanJitterTicks = bridgeHumanJitterTicks;
+        Objects.requireNonNull(bridgeBlockWhitelist, "bridgeBlockWhitelist");
+        Set<String> normalizedWhitelist = new LinkedHashSet<>();
+        for (String blockId : bridgeBlockWhitelist) {
+            if (blockId != null && !blockId.isBlank()) {
+                normalizedWhitelist.add(blockId.trim());
+            }
+        }
+        this.bridgeBlockWhitelist = List.copyOf(normalizedWhitelist);
     }
 
     public static Mine3DConfig defaults() {
@@ -117,7 +204,12 @@ public final class Mine3DConfig {
             true,
             4.5,
             1,
-            3
+            3,
+            true,
+            true,
+            DEFAULT_BRIDGE_STYLE,
+            DEFAULT_BRIDGE_HUMAN_JITTER_TICKS,
+            DEFAULT_BRIDGE_BLOCK_WHITELIST
         );
     }
 
@@ -155,7 +247,12 @@ public final class Mine3DConfig {
                 readBoolean(obj, "naturalLookEnabled", defaults.naturalLookEnabled),
                 readDouble(obj, "aimToleranceDegrees", defaults.aimToleranceDegrees),
                 readInt(obj, "settleTicksBeforeAct", defaults.settleTicksBeforeAct),
-                readInt(obj, "postActHoldTicks", defaults.postActHoldTicks)
+                readInt(obj, "postActHoldTicks", defaults.postActHoldTicks),
+                readBoolean(obj, "parkourEnabled", defaults.parkourEnabled),
+                readBoolean(obj, "bridgingEnabled", defaults.bridgingEnabled),
+                readString(obj, "bridgeStyle", defaults.bridgeStyle),
+                readInt(obj, "bridgeHumanJitterTicks", defaults.bridgeHumanJitterTicks),
+                readStringListOrDefault(obj, "bridgeBlockWhitelist", defaults.bridgeBlockWhitelist)
             );
             if (loaded.maxChatLength < 1 || loaded.maxChatLength > 256 || loaded.minChatIntervalMs < 0L) {
                 LOGGER.warn("Invalid chat limits in {}; using defaults", file);
@@ -171,6 +268,14 @@ public final class Mine3DConfig {
                 || loaded.settleTicksBeforeAct < 0
                 || loaded.postActHoldTicks < 0) {
                 LOGGER.warn("Invalid aim settings in {}; using defaults", file);
+                return defaults;
+            }
+            if (!"ninja".equals(loaded.bridgeStyle) && !"safe".equals(loaded.bridgeStyle)) {
+                LOGGER.warn("Invalid bridgeStyle '{}' in {}; using defaults", loaded.bridgeStyle, file);
+                return defaults;
+            }
+            if (loaded.bridgeHumanJitterTicks < 0 || loaded.bridgeHumanJitterTicks > MAX_BRIDGE_HUMAN_JITTER_TICKS) {
+                LOGGER.warn("Invalid bridgeHumanJitterTicks {} in {}; using defaults", loaded.bridgeHumanJitterTicks, file);
                 return defaults;
             }
             loaded.toAimConfig();
@@ -206,6 +311,15 @@ public final class Mine3DConfig {
         obj.addProperty("aimToleranceDegrees", aimToleranceDegrees);
         obj.addProperty("settleTicksBeforeAct", settleTicksBeforeAct);
         obj.addProperty("postActHoldTicks", postActHoldTicks);
+        obj.addProperty("parkourEnabled", parkourEnabled);
+        obj.addProperty("bridgingEnabled", bridgingEnabled);
+        obj.addProperty("bridgeStyle", bridgeStyle);
+        obj.addProperty("bridgeHumanJitterTicks", bridgeHumanJitterTicks);
+        JsonArray bridgeBlocks = new JsonArray();
+        for (String blockId : bridgeBlockWhitelist) {
+            bridgeBlocks.add(blockId);
+        }
+        obj.add("bridgeBlockWhitelist", bridgeBlocks);
         try {
             if (file.getParent() != null) {
                 Files.createDirectories(file.getParent());
@@ -305,6 +419,30 @@ public final class Mine3DConfig {
         return postActHoldTicks;
     }
 
+    public boolean parkourEnabled() {
+        return parkourEnabled;
+    }
+
+    public boolean bridgingEnabled() {
+        return bridgingEnabled;
+    }
+
+    public String bridgeStyle() {
+        return bridgeStyle;
+    }
+
+    public int bridgeHumanJitterTicks() {
+        return bridgeHumanJitterTicks;
+    }
+
+    public List<String> bridgeBlockWhitelist() {
+        return bridgeBlockWhitelist;
+    }
+
+    public BridgeMode toBridgeMode() {
+        return "safe".equalsIgnoreCase(bridgeStyle) ? BridgeMode.SAFE_SNEAK : BridgeMode.NINJA;
+    }
+
     public AimConfig toAimConfig() {
         return new AimConfig(
             naturalLookEnabled,
@@ -351,8 +489,12 @@ public final class Mine3DConfig {
     }
 
     private static List<String> readStringList(JsonObject obj, String key) {
+        return readStringListOrDefault(obj, key, List.of());
+    }
+
+    private static List<String> readStringListOrDefault(JsonObject obj, String key, List<String> fallback) {
         if (!hasNonNull(obj, key) || !obj.get(key).isJsonArray()) {
-            return List.of();
+            return fallback;
         }
         List<String> values = new ArrayList<>();
         for (JsonElement element : obj.getAsJsonArray(key)) {

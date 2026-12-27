@@ -5,10 +5,13 @@ import dev.mine3d.body.AimActionGate;
 import dev.mine3d.body.AimConfig;
 import dev.mine3d.body.AimDecision;
 import dev.mine3d.body.BodyIntent;
+import dev.mine3d.body.BridgeMode;
 import dev.mine3d.body.CellCondition;
 import dev.mine3d.body.DoorTraversal;
+import dev.mine3d.body.MoveType;
 import dev.mine3d.body.NativeAStarPathfinder;
 import dev.mine3d.body.PathResult;
+import dev.mine3d.body.PathStep;
 import dev.mine3d.body.PathingConstraints;
 import dev.mine3d.body.SmoothLookController;
 import dev.mine3d.body.StandTileSelector;
@@ -106,6 +109,10 @@ public final class SurvivalBuildExecutor {
     private static final float FACING_YAW_TOLERANCE = 30.0f;
     private static final double INTERMEDIATE_HORIZ_TOLERANCE = 0.75;
     private static final double INTERMEDIATE_VERT_TOLERANCE = 1.5;
+    private static final double JUMP_LANDING_HORIZ_TOLERANCE = 0.45;
+    private static final double JUMP_LANDING_VERT_TOLERANCE = 0.35;
+    private static final double JUMP_1_TAKEOFF_PROGRESS = 0.10;
+    private static final double JUMP_WIDE_TAKEOFF_PROGRESS = 0.25;
     private static final int MAX_STUCK_REPLANS = 3;
     private static final int MAX_BREAK_TICKS = 400;
     private static final int MAX_STAND_CANDIDATE_PROBES = 32;
@@ -123,7 +130,7 @@ public final class SurvivalBuildExecutor {
     private final AimActionGate aimGate = new AimActionGate();
     private final BlockClassifier classifier = new BlockClassifier();
     private final NativeAStarPathfinder pathfinder = new NativeAStarPathfinder();
-    private final PathingConstraints pathingConstraints = PathingConstraints.defaults();
+    private final PathingConstraints pathingConstraints;
     private final StuckWatchdog watchdog = StuckWatchdog.defaults();
     private final AtomicLong jobSequence = new AtomicLong();
     private final AtomicReference<BuildProgressSnapshot> snapshotRef = new AtomicReference<>();
@@ -152,6 +159,7 @@ public final class SurvivalBuildExecutor {
     private long elapsedTicks;
 
     private List<BlockPos3i> currentPath = new ArrayList<>();
+    private List<PathStep> currentSteps = new ArrayList<>();
     private int pathIndex;
     private BlockPos3i navGoal;
     private int stuckReplans;
@@ -192,14 +200,30 @@ public final class SurvivalBuildExecutor {
         ContainerSyncTracker containerTracker,
         AimConfig aimConfig
     ) {
+        this(buildsDir, capturePipeline, containerTracker, aimConfig, false);
+    }
+
+    public SurvivalBuildExecutor(
+        Path buildsDir,
+        SpatialCapturePipeline capturePipeline,
+        ContainerSyncTracker containerTracker,
+        AimConfig aimConfig,
+        boolean parkourEnabled
+    ) {
         this.store = new SurvivalBuildStore(Objects.requireNonNull(buildsDir, "buildsDir"));
         this.capturePipeline = capturePipeline;
         this.containerTracker = containerTracker;
         this.aimConfig = Objects.requireNonNull(aimConfig, "aimConfig");
+        this.pathingConstraints = new PathingConstraints(3, 4096, false, true, parkourEnabled, false, 20, 0, 2, BridgeMode.NINJA);
     }
 
     public boolean hasActiveBuild() {
         return active;
+    }
+
+    public boolean isCurrentStepJumpGap() {
+        PathStep step = currentStep();
+        return step != null && step.moveType() == MoveType.JUMP_GAP;
     }
 
     public BlockPos3i currentWaypoint() {
@@ -1890,6 +1914,7 @@ public final class SurvivalBuildExecutor {
 
     private void startPath(BlockPos3i target, PathResult.Found found) {
         currentPath = new ArrayList<>(found.path());
+        currentSteps = new ArrayList<>(found.steps());
         pathIndex = currentPath.size() > 1 ? 1 : 0;
         navGoal = target;
         stuckReplans = 0;
@@ -1907,7 +1932,7 @@ public final class SurvivalBuildExecutor {
         Predicate<BlockPos3i> hasLineOfSight
     ) {
         BlockPos3i playerPos = resolveStandingTile(player, grid);
-        while (pathIndex < currentPath.size() - 1 && isWaypointReached(playerPos, currentPath.get(pathIndex), player)) {
+        while (pathIndex < currentPath.size() - 1 && isWaypointReached(playerPos, currentPath.get(pathIndex), currentStep(), player)) {
             pathIndex++;
             watchdog.reset();
         }
@@ -1917,7 +1942,10 @@ public final class SurvivalBuildExecutor {
         }
 
         BlockPos3i wp = currentPath.get(pathIndex);
+        PathStep step = currentStep();
+        boolean isJumpGap = step != null && step.moveType() == MoveType.JUMP_GAP;
         if (pathIndex == currentPath.size() - 1
+            && (!isJumpGap || player.onGround())
             && Math.hypot((wp.x() + 0.5) - player.getX(), (wp.z() + 0.5) - player.getZ()) <= 0.22
             && Math.abs(wp.y() - player.getY()) <= 0.4) {
             int ticks = ++arrivedIdleTicks;
@@ -1949,14 +1977,31 @@ public final class SurvivalBuildExecutor {
                 return Optional.empty();
             }
             currentPath = new ArrayList<>(found.path());
+            currentSteps = new ArrayList<>(found.steps());
             pathIndex = currentPath.size() > 1 ? 1 : 0;
             wp = currentPath.get(pathIndex);
+            step = currentStep();
+            isJumpGap = step != null && step.moveType() == MoveType.JUMP_GAP;
             watchdog.resetForNewWaypoint(wp);
         }
 
         float[] look = anglesToward(player, new Vec3(wp.x() + 0.5, wp.y(), wp.z() + 0.5));
         double wpHoriz = Math.hypot((wp.x() + 0.5) - player.getX(), (wp.z() + 0.5) - player.getZ());
-        boolean jump = nudge || (wp.y() > playerPos.y() && player.getY() < wp.y() - 0.1 && wpHoriz <= 1.3) || player.isInWater();
+        boolean jump;
+        boolean sprint = false;
+        if (isJumpGap) {
+            BlockPos3i prevPos = pathIndex > 0 ? currentPath.get(pathIndex - 1) : playerPos;
+            int dx = wp.x() - prevPos.x();
+            int dz = wp.z() - prevPos.z();
+            int gapWidth = Math.max(1, Math.abs(dx) + Math.abs(dz) - 1);
+            double progress = (player.getX() - (prevPos.x() + 0.5)) * Integer.signum(dx)
+                + (player.getZ() - (prevPos.z() + 0.5)) * Integer.signum(dz);
+            double takeoffProgress = gapWidth == 1 ? JUMP_1_TAKEOFF_PROGRESS : JUMP_WIDE_TAKEOFF_PROGRESS;
+            jump = nudge || player.isInWater() || (player.onGround() && progress >= takeoffProgress);
+            sprint = step.sprint();
+        } else {
+            jump = nudge || (wp.y() > playerPos.y() && player.getY() < wp.y() - 0.1 && wpHoriz <= 1.3) || player.isInWater();
+        }
         boolean left = false;
         boolean right = false;
         if (nudge) {
@@ -1966,7 +2011,7 @@ public final class SurvivalBuildExecutor {
                 right = true;
             }
         }
-        return Optional.of(new BodyIntent(true, false, left, right, jump, false, false, false, null, null, look[0], look[1], false));
+        return Optional.of(new BodyIntent(true, false, left, right, jump, false, sprint, false, null, null, look[0], look[1], false));
     }
 
     private BlockPos3i findStandTile(
@@ -2015,16 +2060,36 @@ public final class SurvivalBuildExecutor {
     private static PathingConstraints withAllowWater(PathingConstraints base) {
         return base.allowWater()
             ? base
-            : new PathingConstraints(base.maxSafeDrop(), base.maxNodesExpanded(), true, base.avoidHazards());
+            : new PathingConstraints(
+                base.maxSafeDrop(),
+                base.maxNodesExpanded(),
+                true,
+                base.avoidHazards(),
+                base.parkourEnabled(),
+                base.bridgingEnabled(),
+                base.foodLevel(),
+                base.expendableBlockCount(),
+                base.bridgeReserve(),
+                base.preferredBridgeMode()
+            );
     }
 
-    private static boolean isWaypointReached(BlockPos3i playerPos, BlockPos3i wp, LocalPlayer player) {
-        if (playerPos.equals(wp)) {
-            return true;
-        }
+    private PathStep currentStep() {
+        return pathIndex >= 0 && pathIndex < currentSteps.size() ? currentSteps.get(pathIndex) : null;
+    }
+
+    private static boolean isWaypointReached(BlockPos3i playerPos, BlockPos3i wp, PathStep step, LocalPlayer player) {
         double dx = (wp.x() + 0.5) - player.getX();
         double dz = (wp.z() + 0.5) - player.getZ();
         double dy = wp.y() - player.getY();
+        if (step != null && step.moveType() == MoveType.JUMP_GAP) {
+            return player.onGround()
+                && Math.hypot(dx, dz) <= JUMP_LANDING_HORIZ_TOLERANCE
+                && Math.abs(dy) <= JUMP_LANDING_VERT_TOLERANCE;
+        }
+        if (playerPos.equals(wp)) {
+            return true;
+        }
         return Math.hypot(dx, dz) <= INTERMEDIATE_HORIZ_TOLERANCE && Math.abs(dy) <= INTERMEDIATE_VERT_TOLERANCE;
     }
 
@@ -2867,6 +2932,7 @@ public final class SurvivalBuildExecutor {
 
     private void clearPath() {
         currentPath.clear();
+        currentSteps.clear();
         pathIndex = 0;
         navGoal = null;
         stuckReplans = 0;

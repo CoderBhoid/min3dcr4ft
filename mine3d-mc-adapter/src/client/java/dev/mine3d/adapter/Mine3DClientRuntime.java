@@ -12,9 +12,15 @@ import dev.mine3d.body.BodyState;
 import dev.mine3d.body.BodyStatusInfo;
 import dev.mine3d.body.BodyTickContext;
 import dev.mine3d.body.BodyTickResult;
+import dev.mine3d.body.BridgeController;
+import dev.mine3d.body.BridgeController.BridgeTickInput;
+import dev.mine3d.body.BridgeController.BridgeTickOutput;
+import dev.mine3d.body.BridgeMode;
 import dev.mine3d.body.Goal;
 import dev.mine3d.body.HazardProbe;
+import dev.mine3d.body.MoveType;
 import dev.mine3d.body.NativeAStarPathfinder;
+import dev.mine3d.body.PathStep;
 import dev.mine3d.body.PathingConstraints;
 import dev.mine3d.body.SafetyReflexConfig;
 import dev.mine3d.body.SafetyReflexEngine;
@@ -64,25 +70,30 @@ import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -132,6 +143,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private final SafetyReflexConfig reflexConfig = SafetyReflexConfig.defaults();
     private AutonomousBodyController bodyController = new AutonomousBodyController();
     private final ClientInputActuator actuator = new ClientInputActuator();
+    private final BridgeController bridgeController = new BridgeController();
     private final BlockClassifier bodyClassifier = new BlockClassifier();
     private final BlockPos.MutableBlockPos probePos = new BlockPos.MutableBlockPos();
     private final ArrayDeque<AudioThreat> recentAudioThreats = new ArrayDeque<>();
@@ -159,6 +171,10 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private EmbeddedMcpServer mcpServer;
     private boolean started;
     private long tickCounter;
+    private int bridgePlaceAttempts;
+    private BlockPos3i lastBridgeTarget;
+    private String lastLoggedBridgePhase;
+    private Set<String> bridgeWhitelist = Set.of();
 
     public synchronized void start() {
         if (started) {
@@ -169,11 +185,24 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         Path gameDir = FabricLoader.getInstance().getGameDir();
 
         config = Mine3DConfig.loadOrCreate(configDir);
+        bridgeWhitelist = Set.copyOf(config.bridgeBlockWhitelist());
         AimConfig aimConfig = config.toAimConfig();
+        PathingConstraints baseConstraints = new PathingConstraints(
+            3,
+            4096,
+            false,
+            true,
+            config.parkourEnabled(),
+            config.bridgingEnabled(),
+            20,
+            0,
+            2,
+            config.toBridgeMode()
+        );
         bodyController = new AutonomousBodyController(
             new SafetyReflexEngine(reflexConfig),
             new NativeAStarPathfinder(),
-            PathingConstraints.defaults(),
+            baseConstraints,
             StuckWatchdog.defaults(),
             aimConfig
         );
@@ -201,7 +230,8 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
             gameDir.resolve("mine3d").resolve("builds"),
             capturePipeline,
             containerTracker,
-            aimConfig
+            aimConfig,
+            config.parkourEnabled()
         );
         interactionRunner = new SurvivalInteractionRunner(containerTracker, aimConfig);
 
@@ -387,11 +417,18 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         Facing facing = BlockClassifier.facingFromDirection(player.getDirection());
         BodyStatusInfo preStatus = bodyController.status();
         boolean buildingActive = survivalExecutor != null && survivalExecutor.hasActiveBuild();
+        boolean interactingActive = interactionRunner != null && interactionRunner.hasActiveJob();
+        PathStep activeStep = (!buildingActive && !interactingActive) ? bodyController.currentStep() : null;
+        boolean isBridging = activeStep != null && activeStep.moveType() == MoveType.BRIDGE_STEP;
+        boolean isJumping = activeStep != null && activeStep.moveType() == MoveType.JUMP_GAP;
+        boolean survivalJumpGap = buildingActive && survivalExecutor.isCurrentStepJumpGap();
         BlockPos3i activeWaypoint = buildingActive ? survivalExecutor.currentWaypoint() : preStatus.currentWaypoint();
         BlockPos3i proposedNextStep = computeProposedNextStep(playerPos, facing, activeWaypoint);
         boolean movingHorizontallyToWaypoint = activeWaypoint != null
             && (activeWaypoint.x() != playerPos.x() || activeWaypoint.z() != playerPos.z());
-        int proposedDropDepth = (buildingActive && (!movingHorizontallyToWaypoint || !player.onGround()))
+        int proposedDropDepth = ((buildingActive && (!movingHorizontallyToWaypoint || !player.onGround() || survivalJumpGap))
+            || isBridging
+            || isJumping)
             ? 0
             : computeProposedDropDepth(level, proposedNextStep);
         List<HazardProbe> localHazards = scanLocalHazards(level, playerPos, proposedNextStep);
@@ -497,18 +534,34 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
             MAX_LOOK_STEP_DEGREES
         );
 
+        PathingConstraints liveConstraints = new PathingConstraints(
+            3,
+            4096,
+            false,
+            true,
+            config.parkourEnabled(),
+            config.bridgingEnabled(),
+            player.getFoodData().getFoodLevel(),
+            InventoryOps.countExpendableBridgeBlocks(player, bridgeWhitelist),
+            2,
+            config.toBridgeMode()
+        );
         List<AudioThreat> activeThreats = collectActiveAudioThreats(gameTime);
         AdapterWalkabilityGrid walkabilityGrid = new AdapterWalkabilityGrid(level);
-        BodyTickResult result = bodyController.tick(bodySnapshot, activeThreats, walkabilityGrid, ctx);
+        BodyTickResult result = bodyController.tick(bodySnapshot, activeThreats, walkabilityGrid, ctx, liveConstraints);
+        boolean bridgeActivePath = false;
         if (result.status().state() == BodyState.REFLEX_OVERRIDE) {
+            resetBridgeState();
             if (survivalExecutor != null) {
                 survivalExecutor.onReflexPreempt(mc);
             }
             if (interactionRunner != null) {
                 interactionRunner.onReflexPreempt(mc);
             }
-            actuator.apply(mc, result.intent());
+            BodyIntent reflexIntent = isBridging ? withSneak(result.intent()) : result.intent();
+            actuator.apply(mc, reflexIntent);
         } else if (survivalExecutor != null && survivalExecutor.hasActiveBuild()) {
+            resetBridgeState();
             Optional<BodyIntent> buildIntent = survivalExecutor.tick(
                 mc,
                 gameTime,
@@ -519,6 +572,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
             );
             actuator.apply(mc, buildIntent.orElse(BodyIntent.IDLE));
         } else if (interactionRunner != null && interactionRunner.hasActiveJob()) {
+            resetBridgeState();
             Optional<BodyIntent> interactIntent = interactionRunner.tick(
                 mc,
                 gameTime,
@@ -529,9 +583,16 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
             );
             actuator.apply(mc, interactIntent.orElse(BodyIntent.IDLE));
         } else {
-            actuator.apply(mc, result.intent());
+            PathStep postStep = bodyController.currentStep();
+            if (postStep != null && postStep.moveType() == MoveType.BRIDGE_STEP) {
+                bridgeActivePath = true;
+                tickBridgeStep(mc, player, level, postStep, gameTime);
+            } else {
+                resetBridgeState();
+                actuator.apply(mc, result.intent());
+            }
         }
-        latestBodyStatus = toSnapshot(result.status());
+        latestBodyStatus = toSnapshot(bridgeActivePath ? bodyController.status() : result.status());
 
         if (activeGoal != null
             && lastEmittedCompletedGoal != activeGoal
@@ -713,6 +774,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         Runnable stopTask = () -> {
             activeGoal = null;
             lastEmittedCompletedGoal = null;
+            resetBridgeState();
             bodyController.stop();
             if (survivalExecutor != null) {
                 survivalExecutor.cancel(mc);
@@ -1058,6 +1120,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private void resetBodyState(Minecraft mc) {
         activeGoal = null;
         lastEmittedCompletedGoal = null;
+        resetBridgeState();
         bodyController.stop();
         actuator.releaseAll(mc);
         latestBodyStatus = BodyStatusSnapshot.idle();
@@ -1065,6 +1128,211 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         synchronized (recentAudioThreats) {
             recentAudioThreats.clear();
         }
+    }
+
+    private void resetBridgeState() {
+        bridgeController.reset();
+        bridgePlaceAttempts = 0;
+        lastBridgeTarget = null;
+        lastLoggedBridgePhase = null;
+    }
+
+    private void tickBridgeStep(
+        Minecraft mc,
+        LocalPlayer player,
+        ClientLevel level,
+        PathStep bridgeStep,
+        long gameTime
+    ) {
+        BlockPos3i foothold = bridgeStep.supportPos();
+        BlockPos3i targetBlock = bridgeStep.pos().add(0, -1, 0);
+        if (!targetBlock.equals(lastBridgeTarget)) {
+            lastBridgeTarget = targetBlock;
+            bridgePlaceAttempts = 0;
+            lastLoggedBridgePhase = null;
+        }
+        int bridgeSlot = InventoryOps.ensureBridgeBlockInHotbar(mc, player, bridgeWhitelist);
+        boolean hasBridgeBlock = bridgeSlot >= 0;
+
+        int dx = targetBlock.x() - foothold.x();
+        int dz = targetBlock.z() - foothold.z();
+        Direction clickFace = cardinalDirection(dx, dz);
+        Vec3 hitVec = new Vec3(
+            foothold.x() + 0.5 + 0.5 * dx,
+            foothold.y() + 0.5,
+            foothold.z() + 0.5 + 0.5 * dz
+        );
+        boolean targetSolidNow = LineOfSightChecker.isSolidSupport(level, targetBlock);
+        boolean supportSolidNow = LineOfSightChecker.isSolidSupport(level, foothold);
+        LineOfSightChecker.RayCheck los = LineOfSightChecker.checkPlacement(
+            level,
+            player,
+            player.getEyePosition(),
+            foothold,
+            clickFace,
+            hitVec
+        );
+        BridgeTickOutput out = bridgeController.tick(new BridgeTickInput(
+            foothold,
+            targetBlock,
+            bridgeStep.bridgeMode(),
+            player.getX(),
+            player.getY(),
+            player.getZ(),
+            player.getYRot(),
+            player.getXRot(),
+            player.onGround(),
+            player.isShiftKeyDown(),
+            targetSolidNow,
+            supportSolidNow,
+            los.clear(),
+            hasBridgeBlock,
+            config.toAimConfig(),
+            config.bridgeHumanJitterTicks()
+        ));
+
+        if (!out.phase().equals(lastLoggedBridgePhase)) {
+            lastLoggedBridgePhase = out.phase();
+            LOGGER.info(
+                "BRIDGE_STATE mode={} phase={} target={} sneak={} pos=({},{},{})",
+                bridgeStep.bridgeMode().name(),
+                out.phase(),
+                targetBlock.toKeyString(),
+                out.intent().sneak(),
+                String.format(Locale.ROOT, "%.2f", player.getX()),
+                String.format(Locale.ROOT, "%.2f", player.getY()),
+                String.format(Locale.ROOT, "%.2f", player.getZ())
+            );
+        }
+
+        if (out.outOfBlocks()) {
+            WorldEvent.ReflexInterrupt event = new WorldEvent.ReflexInterrupt(
+                "MISSING_MATERIALS",
+                targetBlock,
+                false,
+                gameTime
+            );
+            eventBuffer.push(event);
+            sseHub.publish(event);
+            activeGoal = null;
+            lastEmittedCompletedGoal = null;
+            resetBridgeState();
+            bodyController.stop();
+            actuator.apply(mc, withSneak(out.intent()));
+            return;
+        }
+
+        if (out.shouldPlaceBlock() && mc.gameMode != null) {
+            if (supportSolidNow && los.clear() && !targetSolidNow && player.isShiftKeyDown() && bridgeSlot >= 0) {
+                bridgePlaceAttempts++;
+                if (bridgePlaceAttempts > 10) {
+                    WorldEvent.ReflexInterrupt event = new WorldEvent.ReflexInterrupt(
+                        "PLACEMENT_RETRY_EXHAUSTED",
+                        targetBlock,
+                        false,
+                        gameTime
+                    );
+                    eventBuffer.push(event);
+                    sseHub.publish(event);
+                    activeGoal = null;
+                    lastEmittedCompletedGoal = null;
+                    resetBridgeState();
+                    bodyController.stop();
+                    actuator.apply(mc, withSneak(out.intent()));
+                    return;
+                }
+                player.getInventory().setSelectedSlot(bridgeSlot);
+                BlockPos mcFoothold = new BlockPos(foothold.x(), foothold.y(), foothold.z());
+                String kind = bridgeStep.bridgeMode() == BridgeMode.SAFE_SNEAK ? "bridge_safe_sneak" : "bridge_ninja";
+                String supportBlock = level.isOutsideBuildHeight(foothold.y())
+                    || !level.hasChunk(foothold.chunkX(), foothold.chunkZ())
+                    ? "unloaded"
+                    : BlockClassifier.lookupBlockId(level.getBlockState(mcFoothold));
+                LOGGER.info(
+                    "AIM_AUDIT kind={} target={} yawErr={} pitchErr={} settleTicks={} sneak={} supportBlock={} supportSolid={} losClear={} occluderBlock={}",
+                    kind,
+                    targetBlock.toKeyString(),
+                    String.format(Locale.ROOT, "%.2f", out.aim().yawErrorDegrees()),
+                    String.format(Locale.ROOT, "%.2f", out.aim().pitchErrorDegrees()),
+                    out.aim().settledTicks(),
+                    player.isShiftKeyDown(),
+                    supportBlock,
+                    supportSolidNow,
+                    los.clear(),
+                    los.occluderBlock()
+                );
+                mc.gameMode.useItemOn(
+                    player,
+                    InteractionHand.MAIN_HAND,
+                    new BlockHitResult(hitVec, clickFace, mcFoothold, false)
+                );
+                player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
+            }
+        }
+
+        if (out.stepCompleted()) {
+            LOGGER.info("BRIDGE_STEP_DONE target={}", targetBlock.toKeyString());
+            bodyController.advancePastCurrentStep();
+            resetBridgeState();
+        }
+
+        BodyIntent finalIntent = out.intent();
+        if (bridgeSlot >= 0 && finalIntent.selectHotbarSlot() == null) {
+            finalIntent = withHotbarSlot(finalIntent, bridgeSlot);
+        }
+        actuator.apply(mc, finalIntent);
+    }
+
+    private static Direction cardinalDirection(int dx, int dz) {
+        if (dx > 0) {
+            return Direction.EAST;
+        }
+        if (dx < 0) {
+            return Direction.WEST;
+        }
+        if (dz > 0) {
+            return Direction.SOUTH;
+        }
+        return Direction.NORTH;
+    }
+
+    private static BodyIntent withSneak(BodyIntent intent) {
+        if (intent.sneak()) {
+            return intent;
+        }
+        return new BodyIntent(
+            intent.forward(),
+            intent.backward(),
+            intent.left(),
+            intent.right(),
+            intent.jump(),
+            true,
+            intent.sprint(),
+            intent.useItem(),
+            intent.selectHotbarSlot(),
+            intent.breakBlockPos(),
+            intent.targetYaw(),
+            intent.targetPitch(),
+            intent.releaseAll()
+        );
+    }
+
+    private static BodyIntent withHotbarSlot(BodyIntent intent, int slot) {
+        return new BodyIntent(
+            intent.forward(),
+            intent.backward(),
+            intent.left(),
+            intent.right(),
+            intent.jump(),
+            intent.sneak(),
+            intent.sprint(),
+            intent.useItem(),
+            slot,
+            intent.breakBlockPos(),
+            intent.targetYaw(),
+            intent.targetPitch(),
+            intent.releaseAll()
+        );
     }
 
     private void recordAudioPing(WorldEvent.AudioPing ping) {

@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 
 final class InventoryOps {
     private static final Logger LOGGER = LoggerFactory.getLogger(Mine3DMod.MOD_ID + "-inventory");
@@ -217,6 +218,63 @@ final class InventoryOps {
             );
         }
         return selectedHotbarSlot;
+    }
+
+    static int countExpendableBridgeBlocks(LocalPlayer player, Set<String> whitelist) {
+        if (player == null || whitelist == null || whitelist.isEmpty()) {
+            return 0;
+        }
+        Inventory inv = player.getInventory();
+        int limit = Math.min(inv.getContainerSize(), InventoryMenu.INV_SLOT_END);
+        int total = 0;
+        for (int i = 0; i < limit; i++) {
+            ItemStack stack = inv.getItem(i);
+            if (matchesWhitelist(stack, whitelist)) {
+                total += stack.getCount();
+            }
+        }
+        return total;
+    }
+
+    static int ensureBridgeBlockInHotbar(Minecraft mc, LocalPlayer player, Set<String> whitelist) {
+        if (mc == null || player == null || whitelist == null || whitelist.isEmpty()) {
+            return -1;
+        }
+        Inventory inv = player.getInventory();
+        int hotbarSize = Inventory.getSelectionSize();
+        int currentSlot = inv.getSelectedSlot();
+        if (currentSlot >= 0 && currentSlot < hotbarSize && matchesWhitelist(inv.getItem(currentSlot), whitelist)) {
+            return currentSlot;
+        }
+        for (int i = 0; i < hotbarSize; i++) {
+            if (matchesWhitelist(inv.getItem(i), whitelist)) {
+                inv.setSelectedSlot(i);
+                return i;
+            }
+        }
+        if (mc.gameMode == null || player.containerMenu != player.inventoryMenu || !player.containerMenu.getCarried().isEmpty()) {
+            return -1;
+        }
+        int limit = Math.min(inv.getContainerSize(), InventoryMenu.INV_SLOT_END);
+        for (int i = hotbarSize; i < limit; i++) {
+            if (matchesWhitelist(inv.getItem(i), whitelist)) {
+                int targetHotbar = chooseSpareHotbarSlot(inv, -1);
+                mc.gameMode.handleContainerInput(
+                    player.inventoryMenu.containerId,
+                    invSlotToContainerSlot(i),
+                    targetHotbar,
+                    ContainerInput.SWAP,
+                    player
+                );
+                inv.setSelectedSlot(targetHotbar);
+                return targetHotbar;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean matchesWhitelist(ItemStack stack, Set<String> whitelist) {
+        return stack != null && !stack.isEmpty() && whitelist.contains(itemIdOf(stack));
     }
 
     static Integer ensureFoodInHotbar(Minecraft mc, LocalPlayer player, int protectedHotbarSlot) {
