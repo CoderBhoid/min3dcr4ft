@@ -310,31 +310,147 @@ class AutonomousBodyControllerTest {
         assertNull(nav.intent().breakBlockPos());
 
         BlockPos3i inReach = new BlockPos3i(3, 0, 0);
-        BodyTickContext mineCtx = new BodyTickContext(
+        BodyTickContext mineAimCtx = new BodyTickContext(
             3.5, 0.0, 0.5, -90.0f, 0.0f, true, false, null,
             Map.of(), Map.of("minecraft:oak_log", 0), List.of(logPos), 90.0
         );
-        BodyTickResult mine = controller.tick(safeSnapshot(inReach, 2L), List.of(), grid, mineCtx);
-        assertEquals(BodyState.ACTIVE, mine.status().state());
-        assertEquals(logPos, mine.intent().breakBlockPos());
-        assertFalse(mine.intent().forward());
+        BodyTickResult mineAim = controller.tick(safeSnapshot(inReach, 2L), List.of(), grid, mineAimCtx);
+        assertEquals(BodyState.ACTIVE, mineAim.status().state());
+        assertNull(mineAim.intent().breakBlockPos());
+        assertFalse(mineAim.intent().forward());
+
+        BodyTickContext mineAlignedCtx = new BodyTickContext(
+            3.5, 0.0, 0.5, mineAim.intent().targetYaw(), mineAim.intent().targetPitch(), true, false, null,
+            Map.of(), Map.of("minecraft:oak_log", 0), List.of(logPos), 90.0
+        );
+        BodyTickResult mineSettle = controller.tick(safeSnapshot(inReach, 3L), List.of(), grid, mineAlignedCtx);
+        assertEquals(BodyState.ACTIVE, mineSettle.status().state());
+        assertNull(mineSettle.intent().breakBlockPos());
+        assertFalse(mineSettle.intent().forward());
+
+        BodyTickResult mineAct = controller.tick(safeSnapshot(inReach, 4L), List.of(), grid, mineAlignedCtx);
+        assertEquals(BodyState.ACTIVE, mineAct.status().state());
+        assertEquals(logPos, mineAct.intent().breakBlockPos());
+        assertFalse(mineAct.intent().forward());
+
+        BodyTickResult mineLocked = controller.tick(safeSnapshot(inReach, 5L), List.of(), grid, mineAlignedCtx);
+        assertEquals(BodyState.ACTIVE, mineLocked.status().state());
+        assertEquals(logPos, mineLocked.intent().breakBlockPos());
+        assertFalse(mineLocked.intent().forward());
 
         BodyTickContext collectCtx = new BodyTickContext(
-            3.5, 0.0, 0.5, -90.0f, 0.0f, true, false, null,
+            3.5, 0.0, 0.5, mineAlignedCtx.currentYaw(), mineAlignedCtx.currentPitch(), true, false, null,
             Map.of(), Map.of("minecraft:oak_log", 0), List.of(), 90.0
         );
-        BodyTickResult collect = controller.tick(safeSnapshot(inReach, 3L), List.of(), grid, collectCtx);
+        BodyTickResult collect = controller.tick(safeSnapshot(inReach, 6L), List.of(), grid, collectCtx);
         assertEquals(BodyState.ACTIVE, collect.status().state());
         assertNull(collect.intent().breakBlockPos());
         assertTrue(collect.intent().forward());
 
         BodyTickContext doneCtx = new BodyTickContext(
-            5.5, 0.0, 0.5, -90.0f, 0.0f, true, false, null,
+            5.5, 0.0, 0.5, mineAlignedCtx.currentYaw(), mineAlignedCtx.currentPitch(), true, false, null,
             Map.of(), Map.of("minecraft:oak_log", 1), List.of(), 90.0
         );
-        BodyTickResult completed = controller.tick(safeSnapshot(new BlockPos3i(5, 0, 0), 4L), List.of(), grid, doneCtx);
+        BodyTickResult completed = controller.tick(safeSnapshot(new BlockPos3i(5, 0, 0), 7L), List.of(), grid, doneCtx);
         assertEquals(BodyState.COMPLETED, completed.status().state());
         assertEquals(BodyIntent.IDLE, completed.intent());
+    }
+
+    @Test
+    void gatherMaterialsMineReaimsAfterReflexAndForNextBlock() {
+        WalkabilityGrid grid = flatFloor(-2, 10, -3, 3, -1);
+        AutonomousBodyController controller = new AutonomousBodyController(
+            new SafetyReflexEngine(SafetyReflexConfig.defaults()),
+            new NativeAStarPathfinder(),
+            PathingConstraints.defaults(),
+            StuckWatchdog.defaults(),
+            new AimConfig(true, 4.0f, 2, 2, 15.0f)
+        );
+        controller.setGoal(new Goal.GatherMaterials(Map.of("minecraft:oak_log", 2)), 0L);
+
+        BlockPos3i firstLog = new BlockPos3i(5, 0, 0);
+        BlockPos3i secondLog = new BlockPos3i(5, 0, 1);
+        BlockPos3i stand = new BlockPos3i(3, 0, 0);
+
+        float yaw = -90.0f;
+        float pitch = 0.0f;
+        List<BlockPos3i> both = List.of(firstLog, secondLog);
+
+        BodyTickResult aim1 = controller.tick(
+            safeSnapshot(stand, 1L), List.of(), grid,
+            new BodyTickContext(3.5, 0.0, 0.5, yaw, pitch, true, false, null,
+                Map.of(), Map.of("minecraft:oak_log", 0), both, 15.0)
+        );
+        assertNull(aim1.intent().breakBlockPos());
+        yaw = aim1.intent().targetYaw();
+        pitch = aim1.intent().targetPitch();
+
+        BodyTickResult settle1 = controller.tick(
+            safeSnapshot(stand, 2L), List.of(), grid,
+            new BodyTickContext(3.5, 0.0, 0.5, yaw, pitch, true, false, null,
+                Map.of(), Map.of("minecraft:oak_log", 0), both, 15.0)
+        );
+        assertNull(settle1.intent().breakBlockPos());
+
+        BodyTickResult settle2 = controller.tick(
+            safeSnapshot(stand, 3L), List.of(), grid,
+            new BodyTickContext(3.5, 0.0, 0.5, yaw, pitch, true, false, null,
+                Map.of(), Map.of("minecraft:oak_log", 0), both, 15.0)
+        );
+        assertNull(settle2.intent().breakBlockPos());
+
+        BodyTickResult act = controller.tick(
+            safeSnapshot(stand, 4L), List.of(), grid,
+            new BodyTickContext(3.5, 0.0, 0.5, yaw, pitch, true, false, null,
+                Map.of(), Map.of("minecraft:oak_log", 0), both, 15.0)
+        );
+        assertEquals(firstLog, act.intent().breakBlockPos());
+
+        BlockPos3i hazard = new BlockPos3i(4, 0, 0);
+        BodyTickResult reflex = controller.tick(
+            snapshot(stand, 5L, 20, 20.0, 300, false, false, false, hazard, 0,
+                List.of(new HazardProbe(hazard, HazardKind.LAVA))),
+            List.of(), grid,
+            new BodyTickContext(3.5, 0.0, 0.5, yaw, pitch, true, false, null,
+                Map.of(), Map.of("minecraft:oak_log", 0), both, 15.0)
+        );
+        assertEquals(BodyState.REFLEX_OVERRIDE, reflex.status().state());
+        assertNull(reflex.intent().breakBlockPos());
+
+        BodyTickResult resetSettle1 = controller.tick(
+            safeSnapshot(stand, 6L), List.of(), grid,
+            new BodyTickContext(3.5, 0.0, 0.5, yaw, pitch, true, false, null,
+                Map.of(), Map.of("minecraft:oak_log", 0), both, 15.0)
+        );
+        assertNull(resetSettle1.intent().breakBlockPos());
+
+        BodyTickResult resetSettle2 = controller.tick(
+            safeSnapshot(stand, 7L), List.of(), grid,
+            new BodyTickContext(3.5, 0.0, 0.5, yaw, pitch, true, false, null,
+                Map.of(), Map.of("minecraft:oak_log", 0), both, 15.0)
+        );
+        assertNull(resetSettle2.intent().breakBlockPos());
+
+        BodyTickResult resumeAct = controller.tick(
+            safeSnapshot(stand, 8L), List.of(), grid,
+            new BodyTickContext(3.5, 0.0, 0.5, yaw, pitch, true, false, null,
+                Map.of(), Map.of("minecraft:oak_log", 0), both, 15.0)
+        );
+        assertEquals(firstLog, resumeAct.intent().breakBlockPos());
+
+        BodyTickResult collect = controller.tick(
+            safeSnapshot(stand, 9L), List.of(), grid,
+            new BodyTickContext(3.5, 0.0, 0.5, yaw, pitch, true, false, null,
+                Map.of(), Map.of("minecraft:oak_log", 0), List.of(secondLog), 15.0)
+        );
+        assertNull(collect.intent().breakBlockPos());
+
+        BodyTickResult nextAim = controller.tick(
+            safeSnapshot(stand, 10L), List.of(), grid,
+            new BodyTickContext(3.5, 0.0, 0.5, yaw, pitch, true, false, null,
+                Map.of(), Map.of("minecraft:oak_log", 1), List.of(secondLog), 15.0)
+        );
+        assertNull(nextAim.intent().breakBlockPos());
     }
 
     @Test

@@ -42,6 +42,8 @@ public final class AutonomousBodyController {
     private final PathingBackend pathfinder;
     private final PathingConstraints pathingConstraints;
     private final StuckWatchdog watchdog;
+    private final AimConfig aimConfig;
+    private final AimActionGate gatherAimGate = new AimActionGate();
 
     private Goal activeGoal;
     private BodyState state = BodyState.IDLE;
@@ -83,10 +85,21 @@ public final class AutonomousBodyController {
         PathingConstraints pathingConstraints,
         StuckWatchdog watchdog
     ) {
+        this(reflexEngine, pathfinder, pathingConstraints, watchdog, AimConfig.defaults());
+    }
+
+    public AutonomousBodyController(
+        SafetyReflexEngine reflexEngine,
+        PathingBackend pathfinder,
+        PathingConstraints pathingConstraints,
+        StuckWatchdog watchdog,
+        AimConfig aimConfig
+    ) {
         this.reflexEngine = Objects.requireNonNull(reflexEngine, "reflexEngine");
         this.pathfinder = Objects.requireNonNull(pathfinder, "pathfinder");
         this.pathingConstraints = Objects.requireNonNull(pathingConstraints, "pathingConstraints");
         this.watchdog = Objects.requireNonNull(watchdog, "watchdog");
+        this.aimConfig = Objects.requireNonNull(aimConfig, "aimConfig");
     }
 
     public void setGoal(Goal goal, long currentTick) {
@@ -185,6 +198,7 @@ public final class AutonomousBodyController {
             lastInterruptReason = reasonName;
         }
         activeReflex = reasonName;
+        gatherAimGate.reset();
         if (state != BodyState.COMPLETED && state != BodyState.INTERRUPTED) {
             state = BodyState.REFLEX_OVERRIDE;
         }
@@ -424,6 +438,7 @@ public final class AutonomousBodyController {
                 gatherPhase = GatherPhase.DONE;
                 gatherTargetBlock = null;
                 gatherStandPos = null;
+                gatherAimGate.reset();
                 clearPath();
                 watchdog.reset();
                 state = BodyState.COMPLETED;
@@ -497,17 +512,28 @@ public final class AutonomousBodyController {
                     if (gatherTargetBlock == null || !ctx.nearbyTargetBlocks().contains(gatherTargetBlock)) {
                         collectTicks = 0;
                         collectStartCount = ctx.inventoryCounts().getOrDefault(gatherItem, 0);
+                        gatherAimGate.reset();
                         clearPath();
                         gatherPhase = GatherPhase.COLLECT;
                         continue;
                     }
                     if (pos.distanceSquared(gatherTargetBlock) > GATHER_REACH_DIST_SQ) {
+                        gatherAimGate.reset();
                         clearPath();
                         gatherPhase = GatherPhase.NAVIGATE;
                         continue;
                     }
-                    float[] look = lookAnglesToBlockCenter(gatherTargetBlock, ctx, 0.5);
-                    return new BodyIntent(false, false, false, false, false, false, false, false, null, gatherTargetBlock, look[0], look[1], false);
+                    float[] targetLook = rawLookAnglesToBlockCenter(gatherTargetBlock, ctx, 0.5);
+                    AimDecision aim = gatherAimGate.update(
+                        "gather:" + gatherTargetBlock.toKeyString(),
+                        ctx.currentYaw(),
+                        ctx.currentPitch(),
+                        targetLook[0],
+                        targetLook[1],
+                        effectiveAimConfig(ctx)
+                    );
+                    BlockPos3i breakTarget = (aim.shouldAct() || gatherAimGate.isActionFired()) ? gatherTargetBlock : null;
+                    return new BodyIntent(false, false, false, false, false, false, false, false, null, breakTarget, aim.yaw(), aim.pitch(), false);
                 }
                 case COLLECT -> {
                     if (ctx.inventoryCounts().getOrDefault(gatherItem, 0) > collectStartCount
@@ -704,13 +730,39 @@ public final class AutonomousBodyController {
         return new BodyIntent(false, false, false, false, false, false, false, false, null, null, look[0], look[1], releaseAll);
     }
 
-    private static float[] lookAnglesToBlockCenter(BlockPos3i target, BodyTickContext ctx, double yOffset) {
+    private AimConfig effectiveAimConfig(BodyTickContext ctx) {
+        double ctxMaxStep = ctx.maxLookStepDegrees();
+        if (!Double.isFinite(ctxMaxStep) || ctxMaxStep <= 0.0) {
+            return aimConfig;
+        }
+        float step = (float) ctxMaxStep;
+        if (Float.compare(step, aimConfig.maxLookStepDegrees()) == 0) {
+            return aimConfig;
+        }
+        return new AimConfig(
+            aimConfig.enabled(),
+            aimConfig.toleranceDegrees(),
+            aimConfig.settleTicksBeforeAct(),
+            aimConfig.postActHoldTicks(),
+            step
+        );
+    }
+
+    private static float[] rawLookAnglesToBlockCenter(BlockPos3i target, BodyTickContext ctx, double yOffset) {
         double dx = (target.x() + 0.5) - ctx.posX();
         double dy = (target.y() + yOffset) - ctx.posY();
         double dz = (target.z() + 0.5) - ctx.posZ();
+        return new float[]{
+            SmoothLookController.yawToward(dx, dz),
+            SmoothLookController.pitchToward(dx, dy, dz)
+        };
+    }
+
+    private static float[] lookAnglesToBlockCenter(BlockPos3i target, BodyTickContext ctx, double yOffset) {
+        float[] targetLook = rawLookAnglesToBlockCenter(target, ctx, yOffset);
         float maxStep = (float) ctx.maxLookStepDegrees();
-        float yaw = SmoothLookController.stepYaw(ctx.currentYaw(), SmoothLookController.yawToward(dx, dz), maxStep);
-        float pitch = SmoothLookController.stepPitch(ctx.currentPitch(), SmoothLookController.pitchToward(dx, dy, dz), maxStep);
+        float yaw = SmoothLookController.stepYaw(ctx.currentYaw(), targetLook[0], maxStep);
+        float pitch = SmoothLookController.stepPitch(ctx.currentPitch(), targetLook[1], maxStep);
         return new float[]{yaw, pitch};
     }
 
@@ -756,6 +808,7 @@ public final class AutonomousBodyController {
         gatherItem = null;
         gatherTargetBlock = null;
         gatherStandPos = null;
+        gatherAimGate.reset();
         collectTicks = 0;
         collectStartCount = 0;
     }
