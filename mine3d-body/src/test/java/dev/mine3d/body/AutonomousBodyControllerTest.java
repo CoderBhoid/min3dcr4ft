@@ -539,5 +539,134 @@ class AutonomousBodyControllerTest {
         BodyTickResult afterStop = controller.tick(safeSnapshot(start, 2L), List.of(), grid, contextAt(start));
         assertEquals(BodyState.IDLE, afterStop.status().state());
         assertEquals(BodyIntent.IDLE, afterStop.intent());
+        assertNull(controller.currentStep());
+        assertNull(controller.currentSteps());
+    }
+
+    @Test
+    void travelToWithBridgeStepHoldsIdlePausesWatchdogAndAdvancesPastStep() {
+        Map<BlockPos3i, CellCondition> cells = new HashMap<>();
+        cells.put(new BlockPos3i(0, -1, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(1, -3, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(2, -3, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(3, -3, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(4, -3, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(5, -1, 0), CellCondition.SOLID);
+        WalkabilityGrid grid = pos -> cells.getOrDefault(pos, CellCondition.AIR);
+
+        PathingConstraints bridging = new PathingConstraints(3, 4096, false, true, true, true, 20, 10, 2, BridgeMode.NINJA);
+        AutonomousBodyController controller = new AutonomousBodyController(
+            new SafetyReflexEngine(SafetyReflexConfig.defaults()),
+            new NativeAStarPathfinder(),
+            bridging,
+            new StuckWatchdog(1, 2, 1, 0.35)
+        );
+        controller.setGoal(new Goal.TravelTo(OVERWORLD, new BlockPos3i(5, 0, 0), 0.5), 0L);
+
+        BlockPos3i start = new BlockPos3i(0, 0, 0);
+        for (int t = 1; t <= 10; t++) {
+            BodyTickResult res = controller.tick(safeSnapshot(start, t), List.of(), grid, contextAt(start));
+            assertEquals(BodyState.ACTIVE, res.status().state());
+            assertEquals(BodyIntent.IDLE, res.intent());
+            assertEquals(0, res.status().stuckRetries());
+            assertNotNull(controller.currentStep());
+            assertEquals(MoveType.BRIDGE_STEP, controller.currentStep().moveType());
+            assertNotNull(controller.currentSteps());
+        }
+
+        controller.advancePastCurrentStep();
+        assertEquals(new BlockPos3i(2, 0, 0), controller.currentStep().pos());
+        assertEquals(MoveType.BRIDGE_STEP, controller.currentStep().moveType());
+
+        controller.replanCurrentGoal(grid, start);
+        assertEquals(new BlockPos3i(1, 0, 0), controller.currentStep().pos());
+    }
+
+    @Test
+    void travelToWithJumpGapSprintsTriggersJumpAtTakeoffAndWaitsForLanding() {
+        Map<BlockPos3i, CellCondition> cells = new HashMap<>();
+        cells.put(new BlockPos3i(0, -1, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(1, -4, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(2, -4, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(3, -1, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(4, -1, 0), CellCondition.SOLID);
+        WalkabilityGrid grid = pos -> cells.getOrDefault(pos, CellCondition.AIR);
+
+        PathingConstraints parkour = new PathingConstraints(3, 4096, false, true, true, false, 20, 0, 2, BridgeMode.NINJA);
+        AutonomousBodyController controller = new AutonomousBodyController(
+            new SafetyReflexEngine(SafetyReflexConfig.defaults()),
+            new NativeAStarPathfinder(),
+            parkour,
+            StuckWatchdog.defaults()
+        );
+        controller.setGoal(new Goal.TravelTo(OVERWORLD, new BlockPos3i(4, 0, 0), 0.5), 0L);
+
+        BlockPos3i start = new BlockPos3i(0, 0, 0);
+        // Facing South (0 deg) while target is East (-90 deg) -> turn in place crouched before running
+        BodyTickResult turning = controller.tick(safeSnapshot(start, 1L), List.of(), grid, contextAt(start));
+        assertEquals(MoveType.JUMP_GAP, controller.currentStep().moveType());
+        assertFalse(turning.intent().forward());
+        assertTrue(turning.intent().sneak());
+        assertFalse(turning.intent().jump());
+
+        // Facing East (-90 deg) at center of takeoff block (progress = 0.0 < 0.25 for 2-block gap) -> sprint forward, no jump yet
+        BodyTickContext alignedCtx = new BodyTickContext(
+            0.50, 0.0, 0.5, -90.0f, 0.0f, true, false, null, Map.of(), Map.of(), List.of(), 90.0
+        );
+        BodyTickResult approach = controller.tick(safeSnapshot(start, 2L), List.of(), grid, alignedCtx);
+        assertEquals(MoveType.JUMP_GAP, controller.currentStep().moveType());
+        assertTrue(approach.intent().forward());
+        assertTrue(approach.intent().sprint());
+        assertFalse(approach.intent().jump());
+
+        // At takeoff threshold (posX = 0.80 -> progress = 0.30 >= 0.25, onGround = true) -> jump + sprint
+        BodyTickContext takeoffCtx = new BodyTickContext(
+            0.80, 0.0, 0.5, -90.0f, 0.0f, true, false, null, Map.of(), Map.of(), List.of(), 90.0
+        );
+        BodyTickResult takeoff = controller.tick(safeSnapshot(start, 3L), List.of(), grid, takeoffCtx);
+        assertTrue(takeoff.intent().sprint());
+        assertTrue(takeoff.intent().jump());
+
+        // Airborne just over landing edge (horiz = 0.35 <= 0.45, onGround = false) -> must NOT advance waypoint
+        BodyTickContext airborneCtx = new BodyTickContext(
+            3.15, 0.2, 0.5, -90.0f, 0.0f, false, false, null, Map.of(), Map.of(), List.of(), 90.0
+        );
+        controller.tick(safeSnapshot(new BlockPos3i(2, 0, 0), 3L), List.of(), grid, airborneCtx);
+        assertEquals(new BlockPos3i(3, 0, 0), controller.status().currentWaypoint());
+        assertEquals(MoveType.JUMP_GAP, controller.currentStep().moveType());
+
+        // Landed on edge (horiz = 0.35 <= 0.45, dy = 0.0, onGround = true) -> advances to (4,0,0)
+        BodyTickContext landedCtx = new BodyTickContext(
+            3.15, 0.0, 0.5, -90.0f, 0.0f, true, false, null, Map.of(), Map.of(), List.of(), 90.0
+        );
+        controller.tick(safeSnapshot(new BlockPos3i(2, 0, 0), 4L), List.of(), grid, landedCtx);
+        assertEquals(new BlockPos3i(4, 0, 0), controller.status().currentWaypoint());
+        assertEquals(MoveType.WALK, controller.currentStep().moveType());
+    }
+
+    @Test
+    void tickWithConstraintsOverrideUsesLiveFoodAndBlocks() {
+        Map<BlockPos3i, CellCondition> cells = new HashMap<>();
+        cells.put(new BlockPos3i(0, -1, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(1, -4, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(2, -4, 0), CellCondition.SOLID);
+        cells.put(new BlockPos3i(3, -1, 0), CellCondition.SOLID);
+        WalkabilityGrid grid = pos -> cells.getOrDefault(pos, CellCondition.AIR);
+
+        // Default constructor disables parkour & bridging
+        AutonomousBodyController controller = new AutonomousBodyController();
+        controller.setGoal(new Goal.TravelTo(OVERWORLD, new BlockPos3i(3, 0, 0), 0.5), 0L);
+
+        BlockPos3i start = new BlockPos3i(0, 0, 0);
+        PathingConstraints liveJump = new PathingConstraints(3, 4096, false, true, true, false, 20, 0, 2, BridgeMode.NINJA);
+        BodyTickResult jumped = controller.tick(safeSnapshot(start, 1L), List.of(), grid, contextAt(start), liveJump);
+        assertEquals(BodyState.ACTIVE, jumped.status().state());
+        assertEquals(MoveType.JUMP_GAP, controller.currentStep().moveType());
+
+        // New goal using default 4-arg tick still uses constructor constraints (no parkour/bridging)
+        controller.setGoal(new Goal.TravelTo(OVERWORLD, new BlockPos3i(3, 0, 0), 0.5), 2L);
+        BodyTickResult unreachable = controller.tick(safeSnapshot(start, 3L), List.of(), grid, contextAt(start));
+        assertEquals(BodyState.INTERRUPTED, unreachable.status().state());
+        assertEquals("PATH_UNREACHABLE", unreachable.status().lastInterruptReason());
     }
 }

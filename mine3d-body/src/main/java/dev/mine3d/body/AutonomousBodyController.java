@@ -29,6 +29,10 @@ public final class AutonomousBodyController {
     private static final int MAX_GATHER_CANDIDATES = 16;
     private static final double INTERMEDIATE_HORIZ_TOLERANCE = 0.75;
     private static final double INTERMEDIATE_VERT_TOLERANCE = 1.5;
+    private static final double JUMP_LANDING_HORIZ_TOLERANCE = 0.45;
+    private static final double JUMP_LANDING_VERT_TOLERANCE = 0.35;
+    private static final double JUMP_1_TAKEOFF_PROGRESS = 0.10;
+    private static final double JUMP_WIDE_TAKEOFF_PROGRESS = 0.25;
 
     private enum GatherPhase {
         LOCATE,
@@ -48,7 +52,9 @@ public final class AutonomousBodyController {
     private Goal activeGoal;
     private BodyState state = BodyState.IDLE;
     private List<BlockPos3i> currentPath = new ArrayList<>();
+    private List<PathStep> currentSteps = new ArrayList<>();
     private int pathIndex;
+    private boolean exitingBridge;
     private final Set<BlockPos3i> penalizedCells = new HashSet<>();
     private String activeReflex;
     private String lastInterruptReason;
@@ -140,16 +146,73 @@ public final class AutonomousBodyController {
         );
     }
 
+    public PathStep currentStep() {
+        return hasActiveWaypoint() && pathIndex < currentSteps.size() ? currentSteps.get(pathIndex) : null;
+    }
+
+    public List<PathStep> currentSteps() {
+        return hasActiveWaypoint() && !currentSteps.isEmpty() ? List.copyOf(currentSteps) : null;
+    }
+
+    public void advancePastCurrentStep() {
+        if (hasActiveWaypoint()) {
+            boolean wasBridge = isCurrentStepBridge();
+            pathIndex++;
+            boolean stillBridge = isCurrentStepBridge();
+            exitingBridge = wasBridge && !stillBridge;
+            watchdog.reset();
+        }
+    }
+
+    public void replanCurrentGoal(WalkabilityGrid grid, BlockPos3i pos) {
+        Objects.requireNonNull(grid, "grid");
+        Objects.requireNonNull(pos, "pos");
+        clearPath();
+        watchdog.reset();
+        if (activeGoal == null || state == BodyState.COMPLETED || state == BodyState.INTERRUPTED) {
+            return;
+        }
+        switch (activeGoal) {
+            case Goal.TravelTo travel -> planTo(grid, pos, travel.target(), false, true, pathingConstraints);
+            case Goal.FollowEntity ignored -> {
+                if (followTarget != null) {
+                    planTo(grid, pos, followTarget, false, true, pathingConstraints);
+                }
+            }
+            case Goal.GatherMaterials ignored -> {
+                if (gatherStandPos != null) {
+                    planTo(grid, pos, gatherStandPos, false, true, pathingConstraints);
+                }
+            }
+            case Goal.ExploreRadius ignored -> exploreTarget = null;
+            case Goal.IdleGuard ignored -> {
+            }
+            case Goal.BuildBlueprint ignored -> {
+            }
+        }
+    }
+
     public BodyTickResult tick(
         BodySnapshot snapshot,
         List<AudioThreat> audioThreats,
         WalkabilityGrid worldGrid,
         BodyTickContext ctx
     ) {
+        return tick(snapshot, audioThreats, worldGrid, ctx, pathingConstraints);
+    }
+
+    public BodyTickResult tick(
+        BodySnapshot snapshot,
+        List<AudioThreat> audioThreats,
+        WalkabilityGrid worldGrid,
+        BodyTickContext ctx,
+        PathingConstraints constraintsOverride
+    ) {
         Objects.requireNonNull(snapshot, "snapshot");
         Objects.requireNonNull(audioThreats, "audioThreats");
         Objects.requireNonNull(worldGrid, "worldGrid");
         Objects.requireNonNull(ctx, "ctx");
+        Objects.requireNonNull(constraintsOverride, "constraintsOverride");
 
         if (activeGoal != null && state != BodyState.IDLE && state != BodyState.COMPLETED && state != BodyState.INTERRUPTED) {
             if (!goalStartTickSet) {
@@ -178,10 +241,10 @@ public final class AutonomousBodyController {
         BodyIntent intent = switch (activeGoal) {
             case Goal.IdleGuard ignored -> BodyIntent.IDLE;
             case Goal.BuildBlueprint ignored -> BodyIntent.IDLE;
-            case Goal.TravelTo travel -> tickTravelTo(travel, snapshot, worldGrid, ctx, interrupts);
-            case Goal.FollowEntity follow -> tickFollowEntity(follow, snapshot, worldGrid, ctx, interrupts);
-            case Goal.ExploreRadius explore -> tickExploreRadius(explore, snapshot, worldGrid, ctx, interrupts);
-            case Goal.GatherMaterials gather -> tickGatherMaterials(gather, snapshot, worldGrid, ctx, interrupts);
+            case Goal.TravelTo travel -> tickTravelTo(travel, snapshot, worldGrid, ctx, constraintsOverride, interrupts);
+            case Goal.FollowEntity follow -> tickFollowEntity(follow, snapshot, worldGrid, ctx, constraintsOverride, interrupts);
+            case Goal.ExploreRadius explore -> tickExploreRadius(explore, snapshot, worldGrid, ctx, constraintsOverride, interrupts);
+            case Goal.GatherMaterials gather -> tickGatherMaterials(gather, snapshot, worldGrid, ctx, constraintsOverride, interrupts);
         };
         return new BodyTickResult(intent, status(), interrupts);
     }
@@ -234,6 +297,7 @@ public final class AutonomousBodyController {
         BodySnapshot snapshot,
         WalkabilityGrid worldGrid,
         BodyTickContext ctx,
+        PathingConstraints constraints,
         List<BodyInterrupt> interrupts
     ) {
         BlockPos3i pos = snapshot.position();
@@ -244,18 +308,28 @@ public final class AutonomousBodyController {
             return BodyIntent.IDLE;
         }
         if (!hasActiveWaypoint()) {
-            if (!planTo(worldGrid, pos, goal.target(), ctx.inWater(), false)) {
+            if (!planTo(worldGrid, pos, goal.target(), ctx.inWater(), false, constraints)) {
                 return interrupt("PATH_UNREACHABLE", goal.target(), true, snapshot.tick(), interrupts);
             }
             BlockPos3i newWp = currentWaypoint();
+            if (isCurrentStepBridge()) {
+                return BodyIntent.IDLE;
+            }
             watchdog.resetForNewWaypoint(newWp);
             watchdog.update(pos, newWp);
             return steerToward(pos, newWp, ctx, false);
         }
+        if (isCurrentStepBridge()) {
+            return BodyIntent.IDLE;
+        }
         advanceIntermediateWaypoints(pos, ctx);
         BlockPos3i wp = currentWaypoint();
-        if (wp == null) {
+        if (wp == null || isCurrentStepBridge()) {
             return BodyIntent.IDLE;
+        }
+        if (exitingBridge) {
+            watchdog.resetForNewWaypoint(wp);
+            return steerToward(pos, wp, ctx, false);
         }
         StuckWatchdog.Action action = watchdog.update(pos, wp);
         if (action == StuckWatchdog.Action.EXHAUSTED) {
@@ -264,10 +338,13 @@ public final class AutonomousBodyController {
         if (action == StuckWatchdog.Action.REPLAN) {
             penalizedCells.add(wp);
             clearPath();
-            if (!planTo(worldGrid, pos, goal.target(), ctx.inWater(), false)) {
+            if (!planTo(worldGrid, pos, goal.target(), ctx.inWater(), false, constraints)) {
                 return interrupt("PATH_UNREACHABLE", wp, true, snapshot.tick(), interrupts);
             }
             BlockPos3i newWp = currentWaypoint();
+            if (isCurrentStepBridge()) {
+                return BodyIntent.IDLE;
+            }
             watchdog.resetForNewWaypoint(newWp);
             watchdog.update(pos, newWp);
             return steerToward(pos, newWp, ctx, false);
@@ -280,6 +357,7 @@ public final class AutonomousBodyController {
         BodySnapshot snapshot,
         WalkabilityGrid worldGrid,
         BodyTickContext ctx,
+        PathingConstraints constraints,
         List<BodyInterrupt> interrupts
     ) {
         BlockPos3i pos = snapshot.position();
@@ -303,20 +381,29 @@ public final class AutonomousBodyController {
         }
         if (!entityPos.equals(followTarget) || !hasActiveWaypoint()) {
             followTarget = entityPos;
-            if (!planTo(worldGrid, pos, entityPos, ctx.inWater(), true)) {
+            if (!planTo(worldGrid, pos, entityPos, ctx.inWater(), true, constraints)) {
                 interrupts.add(new BodyInterrupt("PATH_UNREACHABLE", entityPos, true, snapshot.tick()));
                 lastInterruptReason = "PATH_UNREACHABLE";
                 return BodyIntent.IDLE;
             }
             BlockPos3i newWp = currentWaypoint();
+            if (isCurrentStepBridge()) {
+                return BodyIntent.IDLE;
+            }
             watchdog.resetForNewWaypoint(newWp);
             watchdog.update(pos, newWp);
             return steerToward(pos, newWp, ctx, false);
+        }
+        if (isCurrentStepBridge()) {
+            return BodyIntent.IDLE;
         }
         advanceIntermediateWaypoints(pos, ctx);
         BlockPos3i wp = currentWaypoint();
         if (wp == null) {
             return lookOnlyIntent(entityPos, ctx, true);
+        }
+        if (isCurrentStepBridge()) {
+            return BodyIntent.IDLE;
         }
         StuckWatchdog.Action action = watchdog.update(pos, wp);
         if (action == StuckWatchdog.Action.EXHAUSTED) {
@@ -325,10 +412,13 @@ public final class AutonomousBodyController {
         if (action == StuckWatchdog.Action.REPLAN) {
             penalizedCells.add(wp);
             clearPath();
-            if (!planTo(worldGrid, pos, entityPos, ctx.inWater(), false)) {
+            if (!planTo(worldGrid, pos, entityPos, ctx.inWater(), false, constraints)) {
                 return lookOnlyIntent(entityPos, ctx, true);
             }
             BlockPos3i newWp = currentWaypoint();
+            if (isCurrentStepBridge()) {
+                return BodyIntent.IDLE;
+            }
             watchdog.resetForNewWaypoint(newWp);
             watchdog.update(pos, newWp);
             return steerToward(pos, newWp, ctx, false);
@@ -341,6 +431,7 @@ public final class AutonomousBodyController {
         BodySnapshot snapshot,
         WalkabilityGrid worldGrid,
         BodyTickContext ctx,
+        PathingConstraints constraints,
         List<BodyInterrupt> interrupts
     ) {
         if (goal.radiusBlocks() == 0) {
@@ -353,24 +444,36 @@ public final class AutonomousBodyController {
             watchdog.reset();
         }
         if (!hasActiveWaypoint() || exploreTarget == null) {
-            if (!planNextExploreLeg(goal, worldGrid, pos, ctx.inWater())) {
+            if (!planNextExploreLeg(goal, worldGrid, pos, ctx.inWater(), constraints)) {
                 return interrupt("NO_EXPLORE_PATH", pos, true, snapshot.tick(), interrupts);
             }
             BlockPos3i newWp = currentWaypoint();
+            if (isCurrentStepBridge()) {
+                return BodyIntent.IDLE;
+            }
             watchdog.resetForNewWaypoint(newWp);
             watchdog.update(pos, newWp);
             return steerToward(pos, newWp, ctx, false);
         }
+        if (isCurrentStepBridge()) {
+            return BodyIntent.IDLE;
+        }
         advanceIntermediateWaypoints(pos, ctx);
         BlockPos3i wp = currentWaypoint();
         if (wp == null) {
-            if (!planNextExploreLeg(goal, worldGrid, pos, ctx.inWater())) {
+            if (!planNextExploreLeg(goal, worldGrid, pos, ctx.inWater(), constraints)) {
                 return interrupt("NO_EXPLORE_PATH", pos, true, snapshot.tick(), interrupts);
             }
             BlockPos3i newWp = currentWaypoint();
+            if (isCurrentStepBridge()) {
+                return BodyIntent.IDLE;
+            }
             watchdog.resetForNewWaypoint(newWp);
             watchdog.update(pos, newWp);
             return steerToward(pos, newWp, ctx, false);
+        }
+        if (isCurrentStepBridge()) {
+            return BodyIntent.IDLE;
         }
         StuckWatchdog.Action action = watchdog.update(pos, wp);
         if (action == StuckWatchdog.Action.EXHAUSTED) {
@@ -380,10 +483,13 @@ public final class AutonomousBodyController {
             penalizedCells.add(wp);
             clearPath();
             exploreTarget = null;
-            if (!planNextExploreLeg(goal, worldGrid, pos, ctx.inWater())) {
+            if (!planNextExploreLeg(goal, worldGrid, pos, ctx.inWater(), constraints)) {
                 return interrupt("NO_EXPLORE_PATH", pos, true, snapshot.tick(), interrupts);
             }
             BlockPos3i newWp = currentWaypoint();
+            if (isCurrentStepBridge()) {
+                return BodyIntent.IDLE;
+            }
             watchdog.resetForNewWaypoint(newWp);
             watchdog.update(pos, newWp);
             return steerToward(pos, newWp, ctx, false);
@@ -391,7 +497,13 @@ public final class AutonomousBodyController {
         return steerToward(pos, wp, ctx, action == StuckWatchdog.Action.NUDGE);
     }
 
-    private boolean planNextExploreLeg(Goal.ExploreRadius goal, WalkabilityGrid worldGrid, BlockPos3i pos, boolean inWater) {
+    private boolean planNextExploreLeg(
+        Goal.ExploreRadius goal,
+        WalkabilityGrid worldGrid,
+        BlockPos3i pos,
+        boolean inWater,
+        PathingConstraints constraints
+    ) {
         int inner = Math.min(goal.radiusBlocks(), Math.max(4, goal.radiusBlocks() / 2));
         for (int attempt = 0; attempt < COMPASS_DIRECTIONS.length * 2; attempt++) {
             int leg = exploreLegIndex++;
@@ -411,7 +523,7 @@ public final class AutonomousBodyController {
             if (candidate.equals(pos)) {
                 continue;
             }
-            if (planTo(worldGrid, pos, candidate, inWater, false)) {
+            if (planTo(worldGrid, pos, candidate, inWater, false, constraints)) {
                 exploreTarget = candidate;
                 return true;
             }
@@ -424,6 +536,7 @@ public final class AutonomousBodyController {
         BodySnapshot snapshot,
         WalkabilityGrid worldGrid,
         BodyTickContext ctx,
+        PathingConstraints constraints,
         List<BodyInterrupt> interrupts
     ) {
         if (!gatherBaselineCaptured) {
@@ -470,24 +583,36 @@ public final class AutonomousBodyController {
                         continue;
                     }
                     if (!hasActiveWaypoint()) {
-                        if (!planToGatherStandPos(worldGrid, pos, gatherTargetBlock, ctx.inWater())) {
+                        if (!planToGatherStandPos(worldGrid, pos, gatherTargetBlock, ctx.inWater(), constraints)) {
                             return interrupt("PATH_UNREACHABLE", gatherTargetBlock, true, snapshot.tick(), interrupts);
                         }
                         BlockPos3i newWp = currentWaypoint();
+                        if (isCurrentStepBridge()) {
+                            return BodyIntent.IDLE;
+                        }
                         watchdog.resetForNewWaypoint(newWp);
                         watchdog.update(pos, newWp);
                         return steerToward(pos, newWp, ctx, false);
                     }
+                    if (isCurrentStepBridge()) {
+                        return BodyIntent.IDLE;
+                    }
                     advanceIntermediateWaypoints(pos, ctx);
                     BlockPos3i wp = currentWaypoint();
                     if (wp == null) {
-                        if (!planToGatherStandPos(worldGrid, pos, gatherTargetBlock, ctx.inWater())) {
+                        if (!planToGatherStandPos(worldGrid, pos, gatherTargetBlock, ctx.inWater(), constraints)) {
                             return interrupt("PATH_UNREACHABLE", gatherTargetBlock, true, snapshot.tick(), interrupts);
                         }
                         BlockPos3i newWp = currentWaypoint();
+                        if (isCurrentStepBridge()) {
+                            return BodyIntent.IDLE;
+                        }
                         watchdog.resetForNewWaypoint(newWp);
                         watchdog.update(pos, newWp);
                         return steerToward(pos, newWp, ctx, false);
+                    }
+                    if (isCurrentStepBridge()) {
+                        return BodyIntent.IDLE;
                     }
                     StuckWatchdog.Action action = watchdog.update(pos, wp);
                     if (action == StuckWatchdog.Action.EXHAUSTED) {
@@ -496,12 +621,15 @@ public final class AutonomousBodyController {
                     if (action == StuckWatchdog.Action.REPLAN) {
                         penalizedCells.add(wp);
                         clearPath();
-                        boolean replanned = (gatherStandPos != null && planTo(worldGrid, pos, gatherStandPos, ctx.inWater(), false))
-                            || planToGatherStandPos(worldGrid, pos, gatherTargetBlock, ctx.inWater());
+                        boolean replanned = (gatherStandPos != null && planTo(worldGrid, pos, gatherStandPos, ctx.inWater(), false, constraints))
+                            || planToGatherStandPos(worldGrid, pos, gatherTargetBlock, ctx.inWater(), constraints);
                         if (!replanned) {
                             return interrupt("PATH_UNREACHABLE", gatherTargetBlock, true, snapshot.tick(), interrupts);
                         }
                         BlockPos3i newWp = currentWaypoint();
+                        if (isCurrentStepBridge()) {
+                            return BodyIntent.IDLE;
+                        }
                         watchdog.resetForNewWaypoint(newWp);
                         watchdog.update(pos, newWp);
                         return steerToward(pos, newWp, ctx, false);
@@ -564,7 +692,8 @@ public final class AutonomousBodyController {
         WalkabilityGrid worldGrid,
         BlockPos3i start,
         BlockPos3i targetBlock,
-        boolean inWater
+        boolean inWater,
+        PathingConstraints constraints
     ) {
         List<BlockPos3i> candidates = new ArrayList<>();
         for (int dx = -4; dx <= 4; dx++) {
@@ -594,7 +723,7 @@ public final class AutonomousBodyController {
         int limit = Math.min(MAX_GATHER_CANDIDATES, candidates.size());
         for (int i = 0; i < limit; i++) {
             BlockPos3i candidate = candidates.get(i);
-            if (planTo(worldGrid, start, candidate, inWater, false)) {
+            if (planTo(worldGrid, start, candidate, inWater, false, constraints)) {
                 gatherStandPos = candidate;
                 return true;
             }
@@ -642,11 +771,13 @@ public final class AutonomousBodyController {
         BlockPos3i start,
         BlockPos3i goal,
         boolean inWater,
-        boolean resetWatchdog
+        boolean resetWatchdog,
+        PathingConstraints constraints
     ) {
-        PathResult result = findPathWithWaterFallback(worldGrid, start, goal, inWater);
+        PathResult result = findPathWithWaterFallback(worldGrid, start, goal, inWater, constraints);
         if (result instanceof PathResult.Found found && !found.path().isEmpty()) {
             currentPath = new ArrayList<>(found.path());
+            currentSteps = new ArrayList<>(found.steps());
             pathIndex = currentPath.size() > 1 ? 1 : 0;
             if (resetWatchdog) {
                 watchdog.reset();
@@ -661,44 +792,78 @@ public final class AutonomousBodyController {
         WalkabilityGrid worldGrid,
         BlockPos3i start,
         BlockPos3i goal,
-        boolean inWater
+        boolean inWater,
+        PathingConstraints constraints
     ) {
         WalkabilityGrid effectiveGrid = penalizedCells.isEmpty()
             ? worldGrid
             : pos -> !pos.equals(start) && penalizedCells.contains(pos)
                 ? CellCondition.HAZARD_LAVA
                 : worldGrid.cellAt(pos);
-        if (inWater || pathingConstraints.allowWater()) {
-            return pathfinder.findPath(effectiveGrid, start, goal, withAllowWater(pathingConstraints));
+        if (inWater || constraints.allowWater()) {
+            return pathfinder.findPath(effectiveGrid, start, goal, withAllowWater(constraints));
         }
-        PathResult landOnly = pathfinder.findPath(effectiveGrid, start, goal, pathingConstraints);
+        PathResult landOnly = pathfinder.findPath(effectiveGrid, start, goal, constraints);
         if (landOnly instanceof PathResult.Found) {
             return landOnly;
         }
-        return pathfinder.findPath(effectiveGrid, start, goal, withAllowWater(pathingConstraints));
+        return pathfinder.findPath(effectiveGrid, start, goal, withAllowWater(constraints));
     }
 
     private static PathingConstraints withAllowWater(PathingConstraints base) {
         return base.allowWater()
             ? base
-            : new PathingConstraints(base.maxSafeDrop(), base.maxNodesExpanded(), true, base.avoidHazards());
+            : new PathingConstraints(
+                base.maxSafeDrop(),
+                base.maxNodesExpanded(),
+                true,
+                base.avoidHazards(),
+                base.parkourEnabled(),
+                base.bridgingEnabled(),
+                base.foodLevel(),
+                base.expendableBlockCount(),
+                base.bridgeReserve(),
+                base.preferredBridgeMode()
+            );
     }
 
     private void advanceIntermediateWaypoints(BlockPos3i pos, BodyTickContext ctx) {
-        while (pathIndex < currentPath.size() - 1 && isIntermediateWaypointReached(pos, currentPath.get(pathIndex), ctx)) {
+        while (pathIndex < currentPath.size() - 1) {
+            PathStep step = currentStep();
+            if (step != null && step.moveType() == MoveType.BRIDGE_STEP) {
+                break;
+            }
+            if (!isIntermediateWaypointReached(pos, currentPath.get(pathIndex), step, ctx)) {
+                break;
+            }
             pathIndex++;
             watchdog.reset();
         }
     }
 
-    private static boolean isIntermediateWaypointReached(BlockPos3i pos, BlockPos3i wp, BodyTickContext ctx) {
+    private static boolean isIntermediateWaypointReached(
+        BlockPos3i pos,
+        BlockPos3i wp,
+        PathStep step,
+        BodyTickContext ctx
+    ) {
         if (pos.equals(wp)) {
             return true;
         }
         double dx = (wp.x() + 0.5) - ctx.posX();
         double dz = (wp.z() + 0.5) - ctx.posZ();
         double dy = wp.y() - ctx.posY();
+        if (step != null && step.moveType() == MoveType.JUMP_GAP) {
+            return ctx.onGround()
+                && Math.hypot(dx, dz) <= JUMP_LANDING_HORIZ_TOLERANCE
+                && Math.abs(dy) <= JUMP_LANDING_VERT_TOLERANCE;
+        }
         return Math.hypot(dx, dz) <= INTERMEDIATE_HORIZ_TOLERANCE && Math.abs(dy) <= INTERMEDIATE_VERT_TOLERANCE;
+    }
+
+    private boolean isCurrentStepBridge() {
+        PathStep step = currentStep();
+        return step != null && step.moveType() == MoveType.BRIDGE_STEP;
     }
 
     private static double distanceToTarget(BlockPos3i pos, BodyTickContext ctx, BlockPos3i target) {
@@ -711,8 +876,52 @@ public final class AutonomousBodyController {
     }
 
     private BodyIntent steerToward(BlockPos3i pos, BlockPos3i waypoint, BodyTickContext ctx, boolean nudge) {
+        float[] rawLook = rawLookAnglesToBlockCenter(waypoint, ctx, 0.0);
         float[] look = lookAnglesToBlockCenter(waypoint, ctx, 0.0);
-        boolean jump = nudge || waypoint.y() > pos.y() || ctx.inWater();
+        float yawDiff = Math.abs(SmoothLookController.wrapDegrees(ctx.currentYaw() - rawLook[0]));
+        PathStep step = currentStep();
+        if (exitingBridge) {
+            if (yawDiff <= 25.0f) {
+                exitingBridge = false;
+            } else {
+                return new BodyIntent(false, false, false, false, false, true, false, false, null, null, look[0], look[1], false);
+            }
+        }
+        boolean forward = true;
+        boolean jump;
+        boolean sprint = false;
+        if (step != null && step.moveType() == MoveType.JUMP_GAP) {
+            BlockPos3i prevPos = pathIndex > 0 ? currentPath.get(pathIndex - 1) : pos;
+            int dx = waypoint.x() - prevPos.x();
+            int dz = waypoint.z() - prevPos.z();
+            int ux = Integer.signum(dx);
+            int uz = Integer.signum(dz);
+            int gapWidth = Math.max(1, Math.abs(dx) + Math.abs(dz) - 1);
+            double progress = (ctx.posX() - (prevPos.x() + 0.5)) * ux
+                + (ctx.posZ() - (prevPos.z() + 0.5)) * uz;
+            double landingProgress = (ctx.posX() - (waypoint.x() + 0.5)) * ux
+                + (ctx.posZ() - (waypoint.z() + 0.5)) * uz;
+            if (ctx.onGround() && progress < 0.10 && yawDiff > 25.0f) {
+                return new BodyIntent(false, false, false, false, false, true, false, false, null, null, look[0], look[1], false);
+            }
+            if (!ctx.onGround() && landingProgress >= -0.20) {
+                forward = false;
+                sprint = false;
+                if (landingProgress <= 0.45) {
+                    float travelYaw = SmoothLookController.yawToward(ux, uz);
+                    look = new float[]{
+                        SmoothLookController.stepYaw(ctx.currentYaw(), travelYaw, (float) ctx.maxLookStepDegrees()),
+                        look[1]
+                    };
+                }
+            } else {
+                sprint = gapWidth > 1 && step.sprint();
+            }
+            double takeoffProgress = gapWidth == 1 ? JUMP_1_TAKEOFF_PROGRESS : JUMP_WIDE_TAKEOFF_PROGRESS;
+            jump = nudge || ctx.inWater() || (ctx.onGround() && progress >= takeoffProgress && yawDiff <= 25.0f);
+        } else {
+            jump = nudge || waypoint.y() > pos.y() || ctx.inWater();
+        }
         boolean left = false;
         boolean right = false;
         if (nudge) {
@@ -722,7 +931,7 @@ public final class AutonomousBodyController {
                 right = true;
             }
         }
-        return new BodyIntent(true, false, left, right, jump, false, false, false, null, null, look[0], look[1], false);
+        return new BodyIntent(forward, false, left, right, jump, false, sprint, false, null, null, look[0], look[1], false);
     }
 
     private static BodyIntent lookOnlyIntent(BlockPos3i target, BodyTickContext ctx, boolean releaseAll) {
@@ -790,7 +999,9 @@ public final class AutonomousBodyController {
 
     private void clearPath() {
         currentPath.clear();
+        currentSteps.clear();
         pathIndex = 0;
+        exitingBridge = false;
     }
 
     private void clearExecutionState() {
