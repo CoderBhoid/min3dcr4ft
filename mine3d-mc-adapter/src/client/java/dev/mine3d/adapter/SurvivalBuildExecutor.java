@@ -73,7 +73,7 @@ public final class SurvivalBuildExecutor {
     public static final int MAX_PLACEMENT_RETRIES = 3;
     public static final double MAX_REACH_DIST = 4.2;
     public static final int CHECKPOINT_INTERVAL_STEPS = 20;
-    public static final int VERIFY_WAIT_TICKS = 4;
+    public static final int VERIFY_WAIT_TICKS = 8;
 
     private static final Logger LOGGER = LoggerFactory.getLogger(Mine3DMod.MOD_ID + "-survival-build");
     private static final String MODE_SURVIVAL = "survival";
@@ -96,7 +96,7 @@ public final class SurvivalBuildExecutor {
     private static final double INTERMEDIATE_HORIZ_TOLERANCE = 0.75;
     private static final double INTERMEDIATE_VERT_TOLERANCE = 1.5;
     private static final int MAX_STUCK_REPLANS = 3;
-    private static final int MAX_BREAK_TICKS = 200;
+    private static final int MAX_BREAK_TICKS = 400;
 
     private final SurvivalBuildStore store;
     private final SpatialCapturePipeline capturePipeline;
@@ -319,7 +319,7 @@ public final class SurvivalBuildExecutor {
             loaded.scaffoldTeardownCursor(),
             loaded.retriesByStep(),
             nextPhase,
-            loaded.lastError(),
+            loaded.phase() == SurvivalBuildPhase.PAUSED_MISSING_MATERIALS ? null : loaded.lastError(),
             Map.of(),
             loaded.elapsedTicks()
         );
@@ -477,6 +477,9 @@ public final class SurvivalBuildExecutor {
         }
 
         missingMaterials.clear();
+        if (lastError != null && lastError.startsWith("Missing materials:")) {
+            lastError = null;
+        }
         if (nextScaffold != null) {
             activeScaffoldTarget = nextScaffold;
             phase = SurvivalBuildPhase.SCAFFOLDING;
@@ -524,6 +527,7 @@ public final class SurvivalBuildExecutor {
             int takenSlot = findMatchingContainerSlot(menu, player.getInventory(), neededNow);
             if (takenSlot >= 0 && mc.gameMode != null) {
                 mc.gameMode.handleContainerInput(menu.containerId, takenSlot, 0, ContainerInput.QUICK_MOVE, player);
+                containerWaitTicks = 0;
                 return Optional.of(BodyIntent.IDLE);
             }
             if (restockContainerPos != null) {
@@ -828,9 +832,12 @@ public final class SurvivalBuildExecutor {
         }
 
         clearPath();
-        if (swapped || (!withinLookTolerance(player, step.yaw(), step.pitch()) && lookTicks < MAX_LOOK_TICKS)) {
+        boolean sneakForSupport = isInteractableAt(level, step.supportPos());
+        if (swapped
+            || (!withinLookTolerance(player, step.yaw(), step.pitch()) && lookTicks < MAX_LOOK_TICKS)
+            || (sneakForSupport && !player.isShiftKeyDown() && lookTicks < MAX_LOOK_TICKS)) {
             lookTicks++;
-            return Optional.of(lookIntent(player, step.yaw(), step.pitch(), hotbarSlot));
+            return Optional.of(lookIntent(player, step.yaw(), step.pitch(), hotbarSlot, sneakForSupport));
         }
 
         if (mc.gameMode != null) {
@@ -841,7 +848,7 @@ public final class SurvivalBuildExecutor {
             verifyWaitTicks = 0;
             lookTicks = 0;
         }
-        return Optional.of(lookIntent(player, step.yaw(), step.pitch(), hotbarSlot));
+        return Optional.of(lookIntent(player, step.yaw(), step.pitch(), hotbarSlot, sneakForSupport));
     }
 
     private Optional<BodyIntent> tickTeardown(
@@ -1195,6 +1202,8 @@ public final class SurvivalBuildExecutor {
         InteractableRecord best = null;
         int bestMatchQty = 0;
         long bestDistSq = Long.MAX_VALUE;
+        InteractableRecord nearestUnknown = null;
+        long nearestUnknownDistSq = Long.MAX_VALUE;
 
         for (SpatialCell cell : cells) {
             for (InteractableRecord record : cell.interactables().values()) {
@@ -1219,6 +1228,13 @@ public final class SurvivalBuildExecutor {
                         continue;
                     }
                 }
+                if (record.containerSummary().isEmpty()) {
+                    if (distSq < nearestUnknownDistSq) {
+                        nearestUnknown = record;
+                        nearestUnknownDistSq = distSq;
+                    }
+                    continue;
+                }
                 int matchQty = 0;
                 for (Map.Entry<String, Integer> deficitEntry : needed.entrySet()) {
                     int have = record.containerSummary().getOrDefault(deficitEntry.getKey(), 0);
@@ -1236,7 +1252,7 @@ public final class SurvivalBuildExecutor {
                 }
             }
         }
-        return best;
+        return best != null ? best : nearestUnknown;
     }
 
     private int findMatchingContainerSlot(
@@ -1735,6 +1751,14 @@ public final class SurvivalBuildExecutor {
         return true;
     }
 
+    private static boolean isInteractableAt(ClientLevel level, BlockPos3i pos) {
+        if (level.isOutsideBuildHeight(pos.y()) || !level.hasChunk(pos.chunkX(), pos.chunkZ())) {
+            return false;
+        }
+        BlockPos mcPos = new BlockPos(pos.x(), pos.y(), pos.z());
+        return BlockClassifier.interactableKind(level.getBlockState(mcPos)) != null;
+    }
+
     private static boolean isSolidAt(ClientLevel level, BlockPos3i pos) {
         if (level.isOutsideBuildHeight(pos.y()) || !level.hasChunk(pos.chunkX(), pos.chunkZ())) {
             return false;
@@ -1832,10 +1856,14 @@ public final class SurvivalBuildExecutor {
     }
 
     private static BodyIntent lookIntent(LocalPlayer player, float targetYaw, float targetPitch, Integer hotbarSlot) {
+        return lookIntent(player, targetYaw, targetPitch, hotbarSlot, false);
+    }
+
+    private static BodyIntent lookIntent(LocalPlayer player, float targetYaw, float targetPitch, Integer hotbarSlot, boolean sneak) {
         float maxStep = (float) MAX_LOOK_STEP_DEGREES;
         float yaw = SmoothLookController.stepYaw(player.getYRot(), targetYaw, maxStep);
         float pitch = SmoothLookController.stepPitch(player.getXRot(), targetPitch, maxStep);
-        return new BodyIntent(false, false, false, false, false, false, false, false, hotbarSlot, null, yaw, pitch, false);
+        return new BodyIntent(false, false, false, false, false, sneak, false, false, hotbarSlot, null, yaw, pitch, false);
     }
 
     private static String formatMissing(Map<String, Integer> missing) {
