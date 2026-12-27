@@ -77,6 +77,7 @@ public final class SpatialCapturePipeline {
     private static final int MAX_HEADROOM = 3;
     private static final int SECTION_SIZE = SpatialCell.SECTION_SIZE;
     private static final int SECTION_VOLUME = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
+    private static final long DIRTY_BURST_BUDGET_NANOS = 2_000_000L;
 
     private final SpatialMemoryStore store;
     private final EphemeralEventBuffer eventBuffer;
@@ -262,7 +263,7 @@ public final class SpatialCapturePipeline {
 
         latestEgoView.set(store.buildEgoView(agentPos, facing, dimension, innerShell, nearbyEntities, tick));
 
-        if (System.nanoTime() >= deadline) {
+        if (System.nanoTime() >= deadline && dirtySections.isEmpty()) {
             return;
         }
         scanMidShellSections(level, dimension, agentPos, nearbyEntities, tick, deadline);
@@ -425,7 +426,8 @@ public final class SpatialCapturePipeline {
 
         Map<CellKey, Map<String, EntitySighting>> entitiesByCell = null;
 
-        while (scanned < maxSections && System.nanoTime() < deadline) {
+        boolean firstDirtyAttempt = true;
+        while (scanned < maxSections && (firstDirtyAttempt || System.nanoTime() < deadline)) {
             CellKey key = dirtySections.poll();
             if (key == null) {
                 break;
@@ -453,6 +455,10 @@ public final class SpatialCapturePipeline {
             if (entitiesByCell == null) {
                 entitiesByCell = groupEntitiesByCell(dimension, nearbyEntities);
             }
+            long sectionDeadline = firstDirtyAttempt
+                ? Math.max(deadline, System.nanoTime() + DIRTY_BURST_BUDGET_NANOS)
+                : deadline;
+            firstDirtyAttempt = false;
             SectionCaptureTask task;
             if (section.hasOnlyAir()) {
                 task = new SectionCaptureTask(
@@ -470,7 +476,7 @@ public final class SpatialCapturePipeline {
                     key,
                     entitiesByCell.getOrDefault(key, Map.of()),
                     tick,
-                    deadline
+                    sectionDeadline
                 );
             }
             if (task == null) {

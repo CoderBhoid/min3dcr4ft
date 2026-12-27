@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.mojang.authlib.GameProfile;
 import dev.mine3d.body.AudioThreat;
 import dev.mine3d.body.AutonomousBodyController;
+import dev.mine3d.body.BodyIntent;
 import dev.mine3d.body.BodyInterrupt;
 import dev.mine3d.body.BodySnapshot;
 import dev.mine3d.body.BodyState;
@@ -97,6 +98,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private static final Logger LOGGER = LoggerFactory.getLogger(Mine3DMod.MOD_ID + "-runtime");
@@ -141,6 +143,7 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     private SessionFocusController focusController;
     private SpatialCapturePipeline capturePipeline;
     private ContainerSyncTracker containerTracker;
+    private SurvivalBuildExecutor survivalExecutor;
     private EmbeddedMcpServer mcpServer;
     private boolean started;
     private long tickCounter;
@@ -174,6 +177,11 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         capturePipeline = new SpatialCapturePipeline(spatialStore, eventBuffer, sseHub, addonRegistry, config);
         capturePipeline.start();
         containerTracker = new ContainerSyncTracker(capturePipeline);
+        survivalExecutor = new SurvivalBuildExecutor(
+            gameDir.resolve("mine3d").resolve("builds"),
+            capturePipeline,
+            containerTracker
+        );
 
         CreativeBuildExecutor.INSTANCE.setCompletionListener(
             (jobId, blueprintId, dimension, anchor, affectedCells, isUndo) -> mc.execute(() -> {
@@ -263,11 +271,19 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         if (soundListenerRegistered.compareAndSet(false, true)) {
             mc.getSoundManager().addListener(soundListener);
         }
+        if (survivalExecutor != null) {
+            survivalExecutor.savedBuildSummary(worldId).ifPresent(summary ->
+                LOGGER.info("Saved survival build found for {}: {}", worldId.value(), summary)
+            );
+        }
         worldReady.set(true);
     }
 
     private void handleDisconnect(Minecraft mc) {
         worldReady.set(false);
+        if (survivalExecutor != null) {
+            survivalExecutor.saveForDisconnect(mc);
+        }
         CreativeBuildExecutor.INSTANCE.clearForDisconnect();
         resetBodyState(mc);
         commandQueue.failAllPending("Disconnected from world");
@@ -436,8 +452,26 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         );
 
         List<AudioThreat> activeThreats = collectActiveAudioThreats(gameTime);
-        BodyTickResult result = bodyController.tick(bodySnapshot, activeThreats, new AdapterWalkabilityGrid(level), ctx);
-        actuator.apply(mc, result.intent());
+        AdapterWalkabilityGrid walkabilityGrid = new AdapterWalkabilityGrid(level);
+        BodyTickResult result = bodyController.tick(bodySnapshot, activeThreats, walkabilityGrid, ctx);
+        if (result.status().state() == BodyState.REFLEX_OVERRIDE) {
+            if (survivalExecutor != null) {
+                survivalExecutor.onReflexPreempt(mc);
+            }
+            actuator.apply(mc, result.intent());
+        } else if (survivalExecutor != null && survivalExecutor.hasActiveBuild()) {
+            Optional<BodyIntent> buildIntent = survivalExecutor.tick(
+                mc,
+                gameTime,
+                walkabilityGrid,
+                spatialStore,
+                eventBuffer,
+                sseHub
+            );
+            actuator.apply(mc, buildIntent.orElse(BodyIntent.IDLE));
+        } else {
+            actuator.apply(mc, result.intent());
+        }
         latestBodyStatus = toSnapshot(result.status());
 
         for (BodyInterrupt interrupt : result.interrupts()) {
@@ -601,6 +635,9 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
         Runnable stopTask = () -> {
             activeGoal = null;
             bodyController.stop();
+            if (survivalExecutor != null) {
+                survivalExecutor.cancel(mc);
+            }
             actuator.releaseAll(mc);
             latestBodyStatus = BodyStatusSnapshot.idle();
         };
@@ -651,6 +688,31 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
     }
 
     @Override
+    public ToolResult executeSurvivalBlueprint(Blueprint blueprint, BlockPos3i anchor) {
+        Objects.requireNonNull(blueprint, "blueprint");
+        Objects.requireNonNull(anchor, "anchor");
+        return runOnClientThread("Survival build", mc -> {
+            WorldId worldId = currentWorldId.get();
+            if (worldId == null || mc.player == null || mc.level == null) {
+                return ToolResult.failure("World is not ready", "WORLD_NOT_READY");
+            }
+            DimensionId dimension = new DimensionId(mc.level.dimension().identifier().toString());
+            return survivalExecutor.start(mc, worldId, dimension, blueprint, anchor);
+        });
+    }
+
+    @Override
+    public ToolResult resumeSurvivalBuild() {
+        return runOnClientThread("Survival resume", mc -> {
+            WorldId worldId = currentWorldId.get();
+            if (worldId == null || mc.player == null || mc.level == null) {
+                return ToolResult.failure("World is not ready", "WORLD_NOT_READY");
+            }
+            return survivalExecutor.resume(mc, worldId);
+        });
+    }
+
+    @Override
     public ToolResult undoLastCreativeBuild() {
         return runWithCreativeAuthority(
             "Creative undo",
@@ -660,7 +722,41 @@ public final class Mine3DClientRuntime implements Mine3DWorldBridge {
 
     @Override
     public BuildProgressSnapshot buildProgress() {
+        if (survivalExecutor != null) {
+            return survivalExecutor.progress().orElseGet(CreativeBuildExecutor.INSTANCE::progress);
+        }
         return CreativeBuildExecutor.INSTANCE.progress();
+    }
+
+    private ToolResult runOnClientThread(String label, Function<Minecraft, ToolResult> action) {
+        if (!worldReady.get() || survivalExecutor == null) {
+            return ToolResult.failure("World is not ready", "WORLD_NOT_READY");
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.isSameThread()) {
+            if (!worldReady.get() || mc.player == null || mc.level == null) {
+                return ToolResult.failure("World is not ready", "WORLD_NOT_READY");
+            }
+            return action.apply(mc);
+        }
+        CompletableFuture<ToolResult> future = commandQueue.submit(() -> {
+            Minecraft client = Minecraft.getInstance();
+            if (!worldReady.get() || client.player == null || client.level == null) {
+                return ToolResult.failure("World is not ready", "WORLD_NOT_READY");
+            }
+            return action.apply(client);
+        });
+        long timeoutMs = config != null ? config.commandTimeoutMs() : DISCONNECT_DRAIN_TIMEOUT_MS;
+        try {
+            return future.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            return ToolResult.failure(label + " timed out", "TIMEOUT");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ToolResult.failure(label + " interrupted", "INTERRUPTED");
+        } catch (ExecutionException e) {
+            return ToolResult.failure(label + " failed: " + e.getCause().getMessage(), "SURVIVAL_FAILED");
+        }
     }
 
     @Override
