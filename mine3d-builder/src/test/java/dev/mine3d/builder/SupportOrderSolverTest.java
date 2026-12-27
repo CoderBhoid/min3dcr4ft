@@ -208,4 +208,140 @@ class SupportOrderSolverTest {
         assertEquals(0.0f, bed.yaw(), 1e-4f);
         assertEquals(List.of(new BlockPos3i(0, 1, 3)), bed.reservedPositions());
     }
+
+    @Test
+    void overhangBlockAdjacentToWallGeneratesUnderneathScaffoldColumnAndClicksUp() {
+        Blueprint bp = overhangFixture();
+        SupportOrderSolver solver = new SupportOrderSolver();
+        SolveResult result = solver.solve(bp);
+        assertTrue(result.unresolvablePositions().isEmpty(), "Unresolvable: " + result.unresolvablePositions());
+
+        Set<BlockPos3i> expectedScaffolds = Set.of(
+            new BlockPos3i(1, 0, 0),
+            new BlockPos3i(1, 1, 0),
+            new BlockPos3i(1, 2, 0)
+        );
+        assertTrue(
+            result.scaffoldPositions().containsAll(expectedScaffolds),
+            "Expected scaffolds " + expectedScaffolds + " but got " + result.scaffoldPositions()
+        );
+
+        PlacementStep overhangStep = result.steps().stream()
+            .filter(step -> step.target().equals(new BlockPos3i(1, 3, 0)))
+            .findFirst()
+            .orElseThrow();
+        assertEquals(new BlockPos3i(1, 2, 0), overhangStep.supportPos());
+        assertEquals(Face.UP, overhangStep.clickFace());
+        assertTrue(overhangStep.requiresScaffold());
+
+        assertEquals(
+            List.of(new BlockPos3i(1, 2, 0), new BlockPos3i(1, 1, 0), new BlockPos3i(1, 0, 0)),
+            solver.scaffoldTeardownOrder(result)
+        );
+    }
+
+    @Test
+    void noPlacementStepUsesAirSupport() {
+        Blueprint house = HouseMacro.generate(new HouseSpec(7, 7, 4, 3, Map.of()));
+        assertNoStepUsesAirSupport(house, groundFor(house));
+
+        Blueprint castle = CastleMacro.generate(new CastleSpec("medieval", 17, 17, 5, 4, 2, Map.of()));
+        assertNoStepUsesAirSupport(castle, groundFor(castle));
+
+        Blueprint overhang = overhangFixture();
+        Set<BlockPos3i> overhangGround = Set.of(new BlockPos3i(0, -1, 0), new BlockPos3i(1, -1, 0));
+        assertNoStepUsesAirSupport(overhang, overhangGround);
+    }
+
+    @Test
+    void wallMountedAttachmentStillUsesHorizontalSupportWithoutScaffold() {
+        Map<BlockPos3i, BlockStateSpec> blocks = new LinkedHashMap<>();
+        blocks.put(new BlockPos3i(0, 0, 0), BlockStateSpec.of("minecraft:stone"));
+        blocks.put(new BlockPos3i(0, 1, 0), BlockStateSpec.of("minecraft:stone"));
+        blocks.put(new BlockPos3i(0, 2, 0), BlockStateSpec.of("minecraft:stone"));
+        blocks.put(new BlockPos3i(1, 1, 0), BlockStateSpec.of("minecraft:wall_torch", Map.of("facing", "east")));
+        blocks.put(new BlockPos3i(1, 2, 0), BlockStateSpec.of("minecraft:ladder", Map.of("facing", "east")));
+
+        Blueprint bp = new Blueprint(
+            "wall-attachments",
+            "Wall Attachments",
+            BoundingBox3i.fromPositions(blocks.keySet()),
+            blocks,
+            List.of(new BlockPos3i(0, 0, 0))
+        );
+
+        SolveResult result = new SupportOrderSolver().solve(bp);
+        assertTrue(result.unresolvablePositions().isEmpty());
+        assertTrue(result.scaffoldPositions().isEmpty());
+
+        Map<BlockPos3i, PlacementStep> byTarget = new LinkedHashMap<>();
+        for (PlacementStep step : result.steps()) {
+            byTarget.put(step.target(), step);
+        }
+
+        PlacementStep torchStep = byTarget.get(new BlockPos3i(1, 1, 0));
+        assertEquals(new BlockPos3i(0, 1, 0), torchStep.supportPos());
+        assertEquals(Face.EAST, torchStep.clickFace());
+        assertFalse(torchStep.requiresScaffold());
+
+        PlacementStep ladderStep = byTarget.get(new BlockPos3i(1, 2, 0));
+        assertEquals(new BlockPos3i(0, 2, 0), ladderStep.supportPos());
+        assertEquals(Face.EAST, ladderStep.clickFace());
+        assertFalse(ladderStep.requiresScaffold());
+    }
+
+    private static Blueprint overhangFixture() {
+        Map<BlockPos3i, BlockStateSpec> blocks = new LinkedHashMap<>();
+        for (int y = 0; y <= 3; y++) {
+            blocks.put(new BlockPos3i(0, y, 0), BlockStateSpec.of("minecraft:stone_bricks"));
+        }
+        blocks.put(new BlockPos3i(1, 3, 0), BlockStateSpec.of("minecraft:stone_bricks"));
+        return new Blueprint(
+            "overhang",
+            "Overhang",
+            BoundingBox3i.fromPositions(blocks.keySet()),
+            blocks,
+            List.of(new BlockPos3i(0, 0, 0))
+        );
+    }
+
+    private static Set<BlockPos3i> groundFor(Blueprint bp) {
+        Set<BlockPos3i> ground = new HashSet<>();
+        if (!bp.supportAnchors().isEmpty()) {
+            for (BlockPos3i anchor : bp.supportAnchors()) {
+                ground.add(anchor.add(0, -1, 0));
+            }
+        } else {
+            int groundY = bp.bounds().min().y() - 1;
+            for (int x = bp.bounds().min().x(); x <= bp.bounds().max().x(); x++) {
+                for (int z = bp.bounds().min().z(); z <= bp.bounds().max().z(); z++) {
+                    ground.add(new BlockPos3i(x, groundY, z));
+                }
+            }
+        }
+        return ground;
+    }
+
+    private static void assertNoStepUsesAirSupport(Blueprint bp, Set<BlockPos3i> ground) {
+        SolveResult result = new SupportOrderSolver().solve(bp);
+        assertTrue(result.unresolvablePositions().isEmpty(), "Unresolvable: " + result.unresolvablePositions());
+
+        Set<BlockPos3i> solid = new HashSet<>(ground);
+        solid.addAll(result.scaffoldPositions());
+        for (PlacementStep step : result.steps()) {
+            assertTrue(
+                solid.contains(step.supportPos()),
+                "Step at " + step.target() + " (" + step.state().toCanonicalString()
+                    + ") uses air supportPos " + step.supportPos()
+            );
+            if (!step.state().isNonSolid()) {
+                solid.add(step.target());
+            }
+            for (BlockPos3i reserved : step.reservedPositions()) {
+                if (!step.state().secondaryHalfState().isNonSolid()) {
+                    solid.add(reserved);
+                }
+            }
+        }
+    }
 }

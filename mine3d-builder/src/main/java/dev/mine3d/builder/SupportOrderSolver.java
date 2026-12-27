@@ -93,7 +93,9 @@ public final class SupportOrderSolver {
                 if (!secondaryClear(pos, state, occupied)) {
                     continue;
                 }
-                Optional<DirectionalPlacement> placement = findPlacement(pos, state, solid);
+                Optional<DirectionalPlacement> placement = requiresSideOrCeilingFace(state)
+                    ? findPlacement(pos, state, solid)
+                    : findDirectBottomPlacement(pos, state, solid);
                 if (placement.isEmpty()) {
                     continue;
                 }
@@ -151,6 +153,33 @@ public final class SupportOrderSolver {
             }
 
             if (!scaffolded) {
+                BlockPos3i fallbackPos = null;
+                DirectionalPlacement fallbackPlacement = null;
+                boolean fallbackAttachment = true;
+                for (Map.Entry<BlockPos3i, BlockStateSpec> entry : pending.entrySet()) {
+                    BlockPos3i pos = entry.getKey();
+                    BlockStateSpec state = entry.getValue();
+                    if (requiresPermanentSupport(state) || !secondaryClear(pos, state, occupied)) {
+                        continue;
+                    }
+                    Optional<DirectionalPlacement> placement = findPlacement(pos, state, solid);
+                    if (placement.isEmpty()) {
+                        continue;
+                    }
+                    boolean isAttachment = state.isAttachmentBlock();
+                    if (fallbackPos == null
+                        || pos.y() < fallbackPos.y()
+                        || (pos.y() == fallbackPos.y() && fallbackAttachment && !isAttachment)) {
+                        fallbackPos = pos;
+                        fallbackPlacement = placement.get();
+                        fallbackAttachment = isAttachment;
+                    }
+                }
+                if (fallbackPos != null) {
+                    BlockStateSpec state = pending.remove(fallbackPos);
+                    emitStep(fallbackPos, state, fallbackPlacement, false, steps, occupied, solid);
+                    continue;
+                }
                 unresolvable.addAll(pending.keySet());
                 break;
             }
@@ -180,6 +209,53 @@ public final class SupportOrderSolver {
 
     private static boolean requiresPermanentSupport(BlockStateSpec state) {
         return state.isGravityBlock() || state.isAttachmentBlock();
+    }
+
+    private static boolean requiresSideOrCeilingFace(BlockStateSpec state) {
+        if (state.isWallMounted()) {
+            return true;
+        }
+        if (state.isLantern() && "true".equals(state.properties().get("hanging"))) {
+            return true;
+        }
+        String axis = state.properties().get("axis");
+        if ("x".equalsIgnoreCase(axis) || "z".equalsIgnoreCase(axis)) {
+            return true;
+        }
+        String path = state.path();
+        if ((path.endsWith("_stairs") || path.endsWith("_trapdoor")) && "top".equals(state.properties().get("half"))) {
+            return true;
+        }
+        return path.endsWith("_slab") && "top".equals(state.properties().get("type"));
+    }
+
+    private static Optional<DirectionalPlacement> findDirectBottomPlacement(
+        BlockPos3i pos,
+        BlockStateSpec state,
+        Set<BlockPos3i> solid
+    ) {
+        BlockPos3i below = pos.add(0, -1, 0);
+        if (!solid.contains(below)) {
+            return Optional.empty();
+        }
+        String path = state.path();
+        if (state.isDoor() || state.isBed()) {
+            float yaw = yawForLooking(state.facingProperty().orElse(Facing.NORTH));
+            return Optional.of(new DirectionalPlacement(below, Face.UP, 1.0, yaw, 0.0f));
+        }
+        if (state.isDoublePlant() || state.isGravityBlock() || state.isFloorAttached()) {
+            return Optional.of(new DirectionalPlacement(below, Face.UP, 1.0, 0.0f, 90.0f));
+        }
+        if (path.endsWith("_stairs") || path.endsWith("_trapdoor")) {
+            float yaw = yawForLooking(state.facingProperty().orElse(Facing.NORTH));
+            return Optional.of(new DirectionalPlacement(below, Face.UP, 0.25, yaw, 0.0f));
+        }
+        if (path.endsWith("_slab")) {
+            String type = state.properties().getOrDefault("type", "bottom");
+            double hitY = "double".equals(type) ? 0.5 : 0.25;
+            return Optional.of(new DirectionalPlacement(below, Face.UP, hitY, 0.0f, 0.0f));
+        }
+        return Optional.of(new DirectionalPlacement(below, Face.UP, 1.0, 0.0f, 90.0f));
     }
 
     private static boolean secondaryClear(BlockPos3i pos, BlockStateSpec state, Set<BlockPos3i> occupied) {
