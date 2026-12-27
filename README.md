@@ -369,7 +369,8 @@ Created automatically on first launch by [Mine3DConfig.java](mine3d-mc-adapter/s
   "host": "127.0.0.1",
   "port": 8080,
   "maxRequestsPerSecond": 30,
-  "maxChatLength": 256,
+  "maxChatLength": 120,
+  "minChatIntervalMs": 1500,
   "maxLidarRays": 128,
   "maxLidarDistance": 64.0,
   "scanBudgetNanos": 1500000,
@@ -391,7 +392,8 @@ Created automatically on first launch by [Mine3DConfig.java](mine3d-mc-adapter/s
 | `host` | `string` | `"127.0.0.1"` | Bind address. Non-loopback values are rejected unless `allowNonLoopback` is `true`. |
 | `port` | `int` | `8080` | Local TCP port for `/health`, `/mcp`, and `/mcp/sse`. Cleanly closed on client stop. |
 | `maxRequestsPerSecond` | `int` | `30` | Per-server `RateLimiter` limit. Excess requests return HTTP `429` (`-32029`). |
-| `maxChatLength` | `int` | `256` | Truncation/validation cap applied in `ChatSafetyGuard` before sending chat. |
+| `maxChatLength` | `int` | `120` | Length cap (`1..256`) applied in `ChatSafetyGuard` before sending chat. |
+| `minChatIntervalMs` | `long` | `1500` | Per-message cooldown (`>= 0`) on non-slash chat to prevent SMP spam kicks. Allowlisted slash commands bypass this cooldown. |
 | `maxLidarRays` | `int` | `128` | Hard cap on ray count per `lidar_scan` call. |
 | `maxLidarDistance` | `double` | `64.0` | Hard cap on ray length (blocks) per `lidar_scan` call. |
 | `scanBudgetNanos` | `long` | `1500000` | Client-tick capture budget (`1.5 ms`). Must be `> 0`. |
@@ -800,6 +802,45 @@ Sample `plan_blueprint` call (elevated overhang test structure):
 ```
 
 </details>
+
+---
+
+## Autonomous Brain Daemon (`mine3d-brain`)
+
+A standalone Rust CLI daemon under `mine3d-brain/` pairs a fast System 1 SSE event gate with a provider-agnostic System 2 tool loop so Minecraft runs autonomously even when nobody is prompting an LLM.
+
+### Build and Test
+
+Run Cargo separately from Gradle and Minecraft on low-RAM hosts (`-j 2`):
+
+```bash
+cd mine3d-brain
+cargo test -j 2
+cargo build --release -j 2
+```
+
+The release binary is written to `mine3d-brain/target/release/mine3d-brain`.
+
+### Configure
+
+Copy [mine3d-brain/mine3d-brain.example.toml](mine3d-brain/mine3d-brain.example.toml) to `mine3d-brain.toml` (gitignored) and export your API key in the env var named by `api_key_env`:
+
+```bash
+cp mine3d-brain.example.toml mine3d-brain.toml
+export OPENAI_API_KEY="your-key-here"   # or GEMINI_API_KEY when provider = "gemini"
+./target/release/mine3d-brain --config mine3d-brain.toml
+```
+
+Supported providers:
+- `openai_compat`: any OpenAI-compatible `/chat/completions` endpoint (OpenRouter, Groq, local `llama.cpp`, or mock HTTP servers). Loopback URLs allow omitting the API key.
+- `gemini`: Gemini REST `generateContent` endpoint using the `x-goog-api-key` header (key is never placed in query strings).
+
+### Runtime Architecture
+
+- **System 1 gate (`src/system1.rs`)**: drops `ChatMessage` events with `isSelf: true`, drops blank chat and non-threatening audio pings, debounces multi-line player chat bursts (`chat_debounce_ms = 1500`), wakes immediately on damage, threatening audio (`<= threat_audio_distance`), `goal_completed`, `build_completed`, `reflex_interrupt`, and key salience alerts, and runs an adaptive heartbeat (`35s` idle, `90s` busy).
+- **System 2 loop (`src/daemon.rs`, `src/llm.rs`)**: pulls compact `get_ego_view`, `get_body_status`, and buffered events, executes up to `max_tool_steps` (`6`) calling Mine3D's 22 MCP tools plus 3 internal mind tools (`update_agenda`, `append_journal`, `update_social_note`), trims outgoing `send_chat` replies to single-line lowercase `<= 80` chars, and enforces a rolling 60s `max_llm_calls_per_minute` circuit breaker.
+- **Persistent mind files (`src/mind.rs`)**: stored atomically per `world_id` under `mine3d/brain/<world_id>/` (gitignored): `persona.md`, `agenda.json`, `journal.md` (auto-trimmed to last `20` entries), and `social.json`.
+- **Clean shutdown**: on `SIGINT` or `SIGTERM`, saves mind state, calls `stop_action`, and sends `DELETE /mcp` so `pauseOnLostFocus` restores cleanly.
 
 ---
 

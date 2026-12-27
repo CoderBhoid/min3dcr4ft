@@ -30,7 +30,7 @@ Pass `--args="--quickPlaySingleplayer <world_name>"` to load a local world autom
 ### Configure `config/mine3d.json`
 Defaults created on first launch:
 - `host`: `"127.0.0.1"`, `port`: `8080`, `allowNonLoopback`: `false`
-- `maxRequestsPerSecond`: `30`, `sessionIdleSeconds`: `300`, `commandTimeoutMs`: `2000`
+- `maxRequestsPerSecond`: `30`, `maxChatLength`: `120`, `minChatIntervalMs`: `1500`, `sessionIdleSeconds`: `300`, `commandTimeoutMs`: `2000`
 - `autoDisablePauseOnLostFocus`: `true` (disables singleplayer pause only while an MCP session is active, then restores your previous setting)
 - `allowedChatCommands`: `[]` (slash commands are blocked unless explicitly allowlisted)
 - `naturalLookEnabled`: `true`, `aimToleranceDegrees`: `4.5`, `settleTicksBeforeAct`: `1`, `postActHoldTicks`: `3`
@@ -66,8 +66,8 @@ Expected JSON: `{"ok":true,"worldReady":true,"activeSessions":0,"port":8080}`.
 4. Call `tools/list` once to inspect the 22 registered tools and schemas.
 
 ### 2. Subscribe or Poll Events
-- **Streaming:** Open `GET http://127.0.0.1:8080/mcp/sse` (`Accept: text/event-stream`). Listen for `event: ready` followed by `event: world_event` JSON frames (and `: keepalive` comments every 15s).
-- **Polling:** Call `poll_ephemeral_events` with `{"drain": true, "limit": 30}` before making high-level decisions to read directional `audio_ping` threats, `chat_message`, `salience_event` (`CONTENTS_CHANGED`, `interactable_changed`), and `reflex_interrupt` notices.
+- **Streaming:** Open `GET http://127.0.0.1:8080/mcp/sse` (`Accept: text/event-stream`). Listen for `event: ready` followed by `event: world_event` JSON frames (`audio_ping`, `damage_taken`, `chat_message` with `isSelf`, `reflex_interrupt`, `salience_event`, `goal_completed`, `build_completed`), plus `: keepalive` comments every 15s.
+- **Polling:** Call `poll_ephemeral_events` with `{"drain": true, "limit": 30}` before making high-level decisions to read directional `audio_ping` threats, `chat_message` (check `isSelf`), `salience_event` (`CONTENTS_CHANGED`, `interactable_changed`), `goal_completed`, `build_completed`, and `reflex_interrupt` notices.
 
 ### 3. Perceive Efficiently
 - Call `get_ego_view` (defaults to compact ASCII under 4 KB; pass `{"detail": "raw"}` only for debugging).
@@ -93,10 +93,17 @@ Issue high-level goals instead of per-tick keypresses:
 - `get_build_progress`: poll state (`PLANNING`, `RESTOCKING`, `SCAFFOLDING`, `BUILDING`, `TEARDOWN`, `PAUSED_MISSING_MATERIALS`, `COMPLETED`, `CANCELLED`).
 - `resume_survival_build`: reload the saved `mine3d/builds/*.build.json.gz` checkpoint after restocking or rejoining; already-placed blocks are skipped automatically.
 
-### 6. Handle Safety Interrupts & Rate Limits
+### 6. Autonomous Chat & Task Loop
+When running as a continuous SMP agent (or using the bundled Rust daemon under `mine3d-brain/`):
+- **Wake on SSE, do not busy-poll.** Subscribe to `/mcp/sse` and sleep while `mine3d-body` executes goals and Survival builds at 20 TPS. Wake immediately on `chat_message` (with `isSelf: false`), `damage_taken`, threatening `audio_ping`, `goal_completed`, `build_completed`, `reflex_interrupt`, or salient `CONTENTS_CHANGED`/`hazard_appeared` alerts.
+- **Strictly ignore `isSelf: true`.** Every `chat_message` includes `sender` and `isSelf` (derived from `GameProfile` UUID/name on `CHAT` events and `ChatSenderParser` prefix fallback on `GAME` messages). Drop `isSelf: true` immediately so you never reply to your own chat echo.
+- **Wait for completion events.** After calling `move_to`, `gather_resource`, or `execute_blueprint`, do not loop-poll every second. Wait for `goal_completed` or `build_completed` (or a `reflex_interrupt`) over SSE before picking the next action.
+- **Keep SMP replies ultra-short.** Write natural 1-line lowercase replies (`<= 80` chars), never narrate tool calls, and respect the server-side `maxChatLength` (`120` default) and `minChatIntervalMs` (`1500` ms default cooldown on non-slash chat).
+
+### 7. Handle Safety Interrupts & Rate Limits
 - Safety reflexes always preempt active goals and Survival builds (`Safety > Goal`). On `reflex_interrupt` (`LAVA_OBSTRUCTION`, `LETHAL_DROP`, `MISSING_MATERIALS`, `AIR_PLACE_BLOCKED`, `PLACEMENT_RETRY_EXHAUSTED`), inspect `get_ego_view` / `get_build_progress`, resolve the cause (supply blocks, pick a clearer site), and issue the next goal or `resume_survival_build`.
 - HTTP `429` (`-32029`) means you exceeded `maxRequestsPerSecond` (`30` req/s default). Back off briefly; the autonomous body keeps running between LLM turns.
 
-### 7. Clean Shutdown
+### 8. Clean Shutdown
 1. Call `stop_action` to release all virtual movement and attack inputs.
 2. Send `DELETE http://127.0.0.1:8080/mcp` with your `Mcp-Session-Id` header (expects HTTP `204`) so `pauseOnLostFocus` restores cleanly.
