@@ -2,11 +2,14 @@ package dev.mine3d.bridge.runtime;
 
 import dev.mine3d.body.Goal;
 import dev.mine3d.bridge.spi.ToolResult;
+import dev.mine3d.builder.Blueprint;
+import dev.mine3d.spatial.BlockPos3i;
 import dev.mine3d.spatial.EgoView;
 import dev.mine3d.spatial.EphemeralEventBuffer;
 import dev.mine3d.spatial.SpatialMemoryStore;
 import dev.mine3d.spatial.WorldId;
 
+import java.nio.file.Path;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
@@ -32,4 +35,12 @@ public interface Mine3DWorldBridge {
     ToolResult stopAction();
 
     BodyStatusSnapshot bodyStatus();
+
+    ToolResult executeCreativeBlueprint(Blueprint blueprint, BlockPos3i anchor);
+
+    ToolResult undoLastCreativeBuild();
+
+    BuildProgressSnapshot buildProgress();
+
+    Path schematicsDirectory();
 }

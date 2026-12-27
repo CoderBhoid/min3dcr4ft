@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.mine3d.body.Goal;
 import dev.mine3d.bridge.runtime.BodyStatusSnapshot;
+import dev.mine3d.bridge.runtime.BuildProgressSnapshot;
 import dev.mine3d.bridge.runtime.InventorySlot;
 import dev.mine3d.bridge.runtime.LidarHit;
 import dev.mine3d.bridge.runtime.LidarRequest;
@@ -14,6 +15,7 @@ import dev.mine3d.bridge.runtime.Mine3DWorldBridge;
 import dev.mine3d.bridge.runtime.PlayerStatusSnapshot;
 import dev.mine3d.bridge.spi.AddonRegistry;
 import dev.mine3d.bridge.spi.ToolResult;
+import dev.mine3d.builder.Blueprint;
 import dev.mine3d.spatial.BlockPos3i;
 import dev.mine3d.spatial.CellKey;
 import dev.mine3d.spatial.DimensionId;
@@ -30,6 +32,7 @@ import dev.mine3d.spatial.SurfaceColumn;
 import dev.mine3d.spatial.WorldEvent;
 import dev.mine3d.spatial.WorldId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.BufferedReader;
 import java.io.InputStream;
@@ -39,6 +42,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -62,6 +67,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class EmbeddedMcpServerTest {
     private static final DimensionId OVERWORLD = new DimensionId("minecraft:overworld");
 
+    @TempDir
+    Path schematicsDir;
+
     @Test
     void rejectsNonLoopbackHostByDefault() {
         assertThrows(IllegalArgumentException.class, () -> new McpServerConfig(
@@ -77,13 +85,14 @@ class EmbeddedMcpServerTest {
     }
 
     @Test
-    void servesMcpLifecycleAllFourteenToolsSseRateLimitAndReleasesPort() throws Exception {
-        FakeWorldBridge bridge = new FakeWorldBridge();
+    void servesMcpLifecycleAllTwentyOneToolsSseRateLimitAndReleasesPort() throws Exception {
+        FakeWorldBridge bridge = new FakeWorldBridge(schematicsDir);
         AddonRegistry registry = new AddonRegistry();
         McpServerConfig config = new McpServerConfig(
             "127.0.0.1", 0, 50, 128, 16, 48.0, true, false, 2000L, 300L, Set.of("say")
         );
-        CoreMcpTools.register(registry, bridge, config);
+        BlueprintStore blueprintStore = new BlueprintStore();
+        CoreMcpTools.register(registry, bridge, config, blueprintStore);
         SseEventHub hub = new SseEventHub(8);
         AtomicInteger activeCalls = new AtomicInteger();
         AtomicInteger idleCalls = new AtomicInteger();
@@ -167,7 +176,14 @@ class EmbeddedMcpServerTest {
                 "explore_radius",
                 "gather_resource",
                 "stop_action",
-                "get_body_status"
+                "get_body_status",
+                "get_build_progress",
+                "plan_blueprint",
+                "build_macro_castle",
+                "execute_blueprint",
+                "undo_last_creative_build",
+                "export_blueprint",
+                "import_blueprint"
             ), toolNames);
 
             JsonObject egoCompactResult = callToolRaw(client, base, sessionId, 10, "get_ego_view", "{}");
@@ -335,6 +351,173 @@ class EmbeddedMcpServerTest {
         }
     }
 
+    @Test
+    void servesBuilderToolsAndSchematicRoundTrips() throws Exception {
+        FakeWorldBridge bridge = new FakeWorldBridge(schematicsDir);
+        AddonRegistry registry = new AddonRegistry();
+        McpServerConfig config = new McpServerConfig(
+            "127.0.0.1", 0, 50, 128, 16, 48.0, true, false, 2000L, 300L, Set.of("say")
+        );
+        BlueprintStore blueprintStore = new BlueprintStore();
+        CoreMcpTools.register(registry, bridge, config, blueprintStore);
+
+        try (EmbeddedMcpServer server = new EmbeddedMcpServer(config, registry, bridge, new SseEventHub(4));
+             HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()) {
+            server.start();
+            URI base = URI.create("http://127.0.0.1:" + server.boundPort());
+            HttpResponse<String> init = postJsonRpc(client, base, null, """
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"builder-test","version":"1.0"}}}
+                """);
+            String sessionId = init.headers().firstValue("Mcp-Session-Id").orElseThrow();
+
+            String planArgs = """
+                {
+                  "id": "cabin-1",
+                  "name": "Test Cabin",
+                  "ops": [
+                    {
+                      "type": "hollow_box",
+                      "min": "0,0,0",
+                      "max": "4,3,4",
+                      "material": {"blockId": "minecraft:oak_planks"},
+                      "thickness": 1
+                    },
+                    {
+                      "type": "doorway",
+                      "pos": "2,1,4",
+                      "facing": "north",
+                      "doorMaterial": {"blockId": "minecraft:oak_door"},
+                      "frameMaterial": {"blockId": "minecraft:oak_log"}
+                    }
+                  ]
+                }
+                """;
+            JsonObject planned = callToolOk(client, base, sessionId, 10, "plan_blueprint", planArgs);
+            assertEquals("cabin-1", planned.get("blueprintId").getAsString());
+            assertEquals("Test Cabin", planned.get("name").getAsString());
+            assertEquals(5, planned.get("sizeX").getAsInt());
+            assertEquals(4, planned.get("sizeY").getAsInt());
+            assertEquals(5, planned.get("sizeZ").getAsInt());
+            assertTrue(planned.get("blockCount").getAsInt() > 0);
+            assertEquals(1, planned.getAsJsonObject("materials").get("minecraft:oak_door").getAsInt());
+            assertTrue(blueprintStore.get("cabin-1").isPresent());
+            assertEquals(1, blueprintStore.size());
+            assertEquals(List.of("cabin-1"), blueprintStore.listIds());
+
+            JsonObject castleInvalid = callToolRaw(client, base, sessionId, 11, "build_macro_castle",
+                "{\"width\":500,\"depth\":21}");
+            assertTrue(castleInvalid.get("isError").getAsBoolean());
+            assertTrue(castleInvalid.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("INVALID_ARGS"));
+            assertEquals(0, bridge.executeCalls.get());
+
+            JsonObject castlePlanOnly = callToolOk(client, base, sessionId, 12, "build_macro_castle",
+                "{\"style\":\"keep\",\"width\":15,\"depth\":15,\"wall_height\":5,\"tower_count\":2,\"keep_floors\":1,\"execute\":false}");
+            assertEquals(0, bridge.executeCalls.get());
+            String planOnlyId = castlePlanOnly.get("blueprintId").getAsString();
+            assertTrue(blueprintStore.get(planOnlyId).isPresent());
+
+            JsonObject castleExec = callToolOk(client, base, sessionId, 13, "build_macro_castle",
+                "{\"style\":\"medieval\",\"width\":15,\"depth\":15,\"wall_height\":5,\"tower_count\":4,\"keep_floors\":2,\"execute\":true,\"mode\":\"creative\"}");
+            String castleId = castleExec.get("blueprintId").getAsString();
+            assertEquals(1, bridge.executeCalls.get());
+            assertEquals(castleId, bridge.lastExecutedBlueprint.get().id());
+            assertEquals(new BlockPos3i(8, 64, 3), bridge.lastExecutedAnchor.get());
+            assertEquals(8, castleExec.getAsJsonObject("anchor").get("x").getAsInt());
+            assertTrue(castleExec.get("blockCount").getAsInt() > 0);
+            assertTrue(castleExec.getAsJsonObject("materials").size() > 0);
+
+            JsonObject castleSurvival = callToolRaw(client, base, sessionId, 14, "build_macro_castle",
+                "{\"style\":\"fort\",\"width\":15,\"depth\":15,\"execute\":true,\"mode\":\"survival\"}");
+            assertTrue(castleSurvival.get("isError").getAsBoolean());
+            String castleSurvivalText = castleSurvival.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
+            assertTrue(castleSurvivalText.contains("NOT_IMPLEMENTED_YET"), castleSurvivalText);
+            String survivalCastleId = castleSurvival.getAsJsonObject("structuredContent").get("blueprintId").getAsString();
+            assertTrue(blueprintStore.get(survivalCastleId).isPresent());
+            assertEquals(1, bridge.executeCalls.get());
+
+            JsonObject missingBp = callToolRaw(client, base, sessionId, 15, "execute_blueprint",
+                "{\"blueprint_id\":\"does-not-exist\"}");
+            assertTrue(missingBp.get("isError").getAsBoolean());
+            assertTrue(missingBp.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("BLUEPRINT_NOT_FOUND"));
+
+            JsonObject survivalExec = callToolRaw(client, base, sessionId, 16, "execute_blueprint",
+                "{\"blueprint_id\":\"cabin-1\",\"mode\":\"survival\"}");
+            assertTrue(survivalExec.get("isError").getAsBoolean());
+            assertTrue(survivalExec.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("NOT_IMPLEMENTED_YET"));
+
+            JsonObject creativeExec = callToolOk(client, base, sessionId, 17, "execute_blueprint",
+                "{\"blueprint_id\":\"cabin-1\",\"mode\":\"creative\"}");
+            assertEquals(2, bridge.executeCalls.get());
+            assertEquals("cabin-1", bridge.lastExecutedBlueprint.get().id());
+            assertEquals(new BlockPos3i(6, 64, 3), bridge.lastExecutedAnchor.get());
+            assertEquals("job-2", creativeExec.get("jobId").getAsString());
+
+            JsonObject idleProgress = callToolOk(client, base, sessionId, 18, "get_build_progress", "{}");
+            assertEquals("IDLE", idleProgress.get("state").getAsString());
+            assertEquals("none", idleProgress.get("mode").getAsString());
+            assertEquals(0, idleProgress.get("undoStackDepth").getAsInt());
+
+            bridge.currentBuildProgress.set(new BuildProgressSnapshot(
+                "job-2", "cabin-1", "creative", "BUILDING", 12, 60, 0, 5L, 4.5, "none", 1
+            ));
+            bridge.worldReady.set(false);
+            JsonObject offlineProgress = callToolOk(client, base, sessionId, 19, "get_build_progress", "{}");
+            assertEquals("job-2", offlineProgress.get("jobId").getAsString());
+            assertEquals("BUILDING", offlineProgress.get("state").getAsString());
+            assertEquals(12, offlineProgress.get("placedBlocks").getAsInt());
+            assertEquals(60, offlineProgress.get("totalBlocks").getAsInt());
+            assertEquals(1, offlineProgress.get("undoStackDepth").getAsInt());
+            bridge.worldReady.set(true);
+
+            JsonObject undoResp = callToolOk(client, base, sessionId, 20, "undo_last_creative_build", "{}");
+            assertTrue(undoResp.get("undone").getAsBoolean());
+            assertEquals(1, bridge.undoCalls.get());
+
+            JsonObject traversalExport = callToolRaw(client, base, sessionId, 21, "export_blueprint",
+                "{\"blueprint_id\":\"cabin-1\",\"filename\":\"../escape.schem\",\"format\":\"schem_v3\"}");
+            assertTrue(traversalExport.get("isError").getAsBoolean());
+            assertTrue(traversalExport.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("INVALID_PATH"));
+
+            JsonObject traversalImport = callToolRaw(client, base, sessionId, 22, "import_blueprint",
+                "{\"filename\":\"../escape.schem\",\"format\":\"auto\"}");
+            assertTrue(traversalImport.get("isError").getAsBoolean());
+            assertTrue(traversalImport.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("INVALID_PATH"));
+
+            JsonObject missingImport = callToolRaw(client, base, sessionId, 23, "import_blueprint",
+                "{\"filename\":\"missing.schem\",\"format\":\"auto\"}");
+            assertTrue(missingImport.get("isError").getAsBoolean());
+            assertTrue(missingImport.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("IMPORT_FAILED"));
+
+            for (String[] spec : new String[][]{
+                {"cabin-json.json", "json"},
+                {"cabin-v2.schem", "schem_v2"},
+                {"cabin-v3.schem", "schem_v3"}
+            }) {
+                String filename = spec[0];
+                String format = spec[1];
+                JsonObject exported = callToolOk(client, base, sessionId, 30, "export_blueprint",
+                    "{\"blueprint_id\":\"cabin-1\",\"filename\":\"" + filename + "\",\"format\":\"" + format + "\"}");
+                assertEquals(filename, exported.get("filename").getAsString());
+                assertTrue(Files.exists(schematicsDir.resolve(filename)));
+
+                BlueprintStore freshStore = new BlueprintStore();
+                AddonRegistry importRegistry = new AddonRegistry();
+                CoreMcpTools.register(importRegistry, bridge, config, freshStore);
+                try (EmbeddedMcpServer importServer = new EmbeddedMcpServer(config, importRegistry, bridge, new SseEventHub(4))) {
+                    importServer.start();
+                    URI importBase = URI.create("http://127.0.0.1:" + importServer.boundPort());
+                    JsonObject imported = callToolOk(client, importBase, null, 40, "import_blueprint",
+                        "{\"filename\":\"" + filename + "\",\"format\":\"auto\"}");
+                    assertEquals("cabin-1", imported.get("blueprintId").getAsString());
+                    assertEquals("Test Cabin", imported.get("name").getAsString());
+                    assertEquals(planned.get("blockCount").getAsInt(), imported.get("blockCount").getAsInt());
+                    assertEquals(1, imported.getAsJsonObject("materials").get("minecraft:oak_door").getAsInt());
+                    assertTrue(freshStore.get("cabin-1").isPresent());
+                }
+            }
+        }
+    }
+
     private static List<String> readSseFrame(BufferedReader reader) throws Exception {
         List<String> lines = new ArrayList<>();
         String line;
@@ -392,6 +575,7 @@ class EmbeddedMcpServerTest {
     }
 
     private static final class FakeWorldBridge implements Mine3DWorldBridge {
+        final Path schematicsDir;
         final AtomicBoolean worldReady = new AtomicBoolean(true);
         final SpatialMemoryStore store = new SpatialMemoryStore();
         final EphemeralEventBuffer buffer = new EphemeralEventBuffer(16);
@@ -399,11 +583,19 @@ class EmbeddedMcpServerTest {
         final AtomicReference<LidarRequest> lastLidarRequest = new AtomicReference<>();
         final AtomicReference<Goal> lastGoal = new AtomicReference<>();
         final AtomicInteger stopActionCalls = new AtomicInteger();
+        final AtomicInteger executeCalls = new AtomicInteger();
+        final AtomicInteger undoCalls = new AtomicInteger();
+        final AtomicReference<Blueprint> lastExecutedBlueprint = new AtomicReference<>();
+        final AtomicReference<BlockPos3i> lastExecutedAnchor = new AtomicReference<>();
         final AtomicReference<BodyStatusSnapshot> currentBodyStatus = new AtomicReference<>(
             new BodyStatusSnapshot("IDLE", "none", null, 0, 0, null, null, 0L)
         );
+        final AtomicReference<BuildProgressSnapshot> currentBuildProgress = new AtomicReference<>(
+            BuildProgressSnapshot.idle()
+        );
 
-        FakeWorldBridge() {
+        FakeWorldBridge(Path schematicsDir) {
+            this.schematicsDir = schematicsDir;
             int[] heights = new int[SpatialCell.HEIGHTMAP_LENGTH];
             Arrays.fill(heights, 64);
             CellKey key = new CellKey(OVERWORLD, 0, 4, 0);
@@ -516,6 +708,30 @@ class EmbeddedMcpServerTest {
         @Override
         public BodyStatusSnapshot bodyStatus() {
             return currentBodyStatus.get();
+        }
+
+        @Override
+        public ToolResult executeCreativeBlueprint(Blueprint blueprint, BlockPos3i anchor) {
+            int n = executeCalls.incrementAndGet();
+            lastExecutedBlueprint.set(blueprint);
+            lastExecutedAnchor.set(anchor);
+            return ToolResult.success("Executed blueprint", "{\"jobId\":\"job-" + n + "\",\"accepted\":true}");
+        }
+
+        @Override
+        public ToolResult undoLastCreativeBuild() {
+            undoCalls.incrementAndGet();
+            return ToolResult.success("Undid last build", "{\"undone\":true}");
+        }
+
+        @Override
+        public BuildProgressSnapshot buildProgress() {
+            return currentBuildProgress.get();
+        }
+
+        @Override
+        public Path schematicsDirectory() {
+            return schematicsDir;
         }
     }
 }

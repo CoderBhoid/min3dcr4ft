@@ -3,10 +3,13 @@ package dev.mine3d.bridge.mcp;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mine3d.bridge.runtime.BodyStatusSnapshot;
+import dev.mine3d.bridge.runtime.BuildProgressSnapshot;
 import dev.mine3d.bridge.runtime.InventorySlot;
 import dev.mine3d.bridge.runtime.LidarHit;
 import dev.mine3d.bridge.runtime.LidarResult;
 import dev.mine3d.bridge.runtime.PlayerStatusSnapshot;
+import dev.mine3d.builder.Blueprint;
+import dev.mine3d.builder.MaterialManifest;
 import dev.mine3d.spatial.BlockPos3i;
 import dev.mine3d.spatial.EgoView;
 import dev.mine3d.spatial.RelativeVec3;
@@ -203,6 +206,44 @@ final class BridgeJson {
             obj.addProperty("lastInterruptReason", status.lastInterruptReason());
         }
         obj.addProperty("goalElapsedTicks", status.goalElapsedTicks());
+        return obj;
+    }
+
+    static JsonObject buildProgress(BuildProgressSnapshot progress) {
+        JsonObject obj = new JsonObject();
+        if (progress.jobId() != null) {
+            obj.addProperty("jobId", progress.jobId());
+        }
+        if (progress.blueprintId() != null) {
+            obj.addProperty("blueprintId", progress.blueprintId());
+        }
+        obj.addProperty("mode", progress.mode());
+        obj.addProperty("state", progress.state());
+        obj.addProperty("placedBlocks", progress.placedBlocks());
+        obj.addProperty("totalBlocks", progress.totalBlocks());
+        obj.addProperty("failedBlocks", progress.failedBlocks());
+        obj.addProperty("elapsedTicks", progress.elapsedTicks());
+        obj.addProperty("serverMspt", progress.serverMspt());
+        if (progress.lastError() != null) {
+            obj.addProperty("lastError", progress.lastError());
+        }
+        obj.addProperty("undoStackDepth", progress.undoStackDepth());
+        return obj;
+    }
+
+    static JsonObject blueprintSummary(Blueprint blueprint, MaterialManifest manifest) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("blueprintId", blueprint.id());
+        obj.addProperty("name", blueprint.name());
+        obj.addProperty("sizeX", blueprint.bounds().sizeX());
+        obj.addProperty("sizeY", blueprint.bounds().sizeY());
+        obj.addProperty("sizeZ", blueprint.bounds().sizeZ());
+        obj.addProperty("blockCount", blueprint.blocks().size());
+        JsonObject materials = new JsonObject();
+        for (Map.Entry<String, Integer> entry : manifest.counts().entrySet()) {
+            materials.addProperty(entry.getKey(), entry.getValue());
+        }
+        obj.add("materials", materials);
         return obj;
     }
 }

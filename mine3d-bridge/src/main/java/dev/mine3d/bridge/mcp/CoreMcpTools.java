@@ -18,9 +18,18 @@ import dev.mine3d.bridge.spi.Mine3DActionAddon;
 import dev.mine3d.bridge.spi.Mine3DSensorAddon;
 import dev.mine3d.bridge.spi.ToolDescriptor;
 import dev.mine3d.bridge.spi.ToolResult;
+import dev.mine3d.builder.Blueprint;
+import dev.mine3d.builder.BlueprintCompiler;
+import dev.mine3d.builder.CastleMacro;
+import dev.mine3d.builder.CastleSpec;
+import dev.mine3d.builder.GeometryOp;
+import dev.mine3d.builder.MaterialManifest;
+import dev.mine3d.builder.SchematicFileStore;
+import dev.mine3d.builder.json.BuilderJson;
 import dev.mine3d.spatial.BlockPos3i;
 import dev.mine3d.spatial.DimensionId;
 import dev.mine3d.spatial.EgoView;
+import dev.mine3d.spatial.Facing;
 import dev.mine3d.spatial.FeatureTag;
 import dev.mine3d.spatial.Landmark;
 import dev.mine3d.spatial.SpatialCell;
@@ -28,11 +37,16 @@ import dev.mine3d.spatial.SpatialMemoryStore;
 import dev.mine3d.spatial.WorldEvent;
 import dev.mine3d.spatial.json.SpatialJson;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -51,6 +65,22 @@ public final class CoreMcpTools {
     private static final double DEFAULT_FOLLOW_DISTANCE = 3.0;
     private static final int MAX_EXPLORE_RADIUS = 128;
     private static final int MAX_GATHER_COUNT = 256;
+    private static final int DEFAULT_CASTLE_SIZE = 21;
+    private static final int MIN_CASTLE_SIZE = 9;
+    private static final int MAX_CASTLE_SIZE = 65;
+    private static final int DEFAULT_CASTLE_WALL_HEIGHT = 7;
+    private static final int MIN_CASTLE_WALL_HEIGHT = 4;
+    private static final int MAX_CASTLE_WALL_HEIGHT = 24;
+    private static final int DEFAULT_CASTLE_TOWERS = 4;
+    private static final int MAX_CASTLE_TOWERS = 8;
+    private static final int DEFAULT_CASTLE_KEEP_FLOORS = 2;
+    private static final int MIN_CASTLE_KEEP_FLOORS = 1;
+    private static final int MAX_CASTLE_KEEP_FLOORS = 6;
+    private static final int CASTLE_FORWARD_OFFSET = 6;
+    private static final int BLUEPRINT_FORWARD_OFFSET = 4;
+    private static final int CASTLE_FLAT_SITE_MAX_SLOPE = 2;
+    private static final Set<String> EXPORT_FORMATS = Set.of("json", "schem_v2", "schem_v3");
+    private static final Set<String> IMPORT_FORMATS = Set.of("auto", "json", "schem_v2", "schem_v3");
 
     private static final String SCHEMA_EMPTY = """
         {"type":"object","properties":{},"additionalProperties":false}
@@ -88,16 +118,42 @@ public final class CoreMcpTools {
     private static final String SCHEMA_GATHER_RESOURCE = """
         {"type":"object","properties":{"item_id":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":256}},"required":["item_id"]}
         """;
+    private static final String SCHEMA_PLAN_BLUEPRINT = """
+        {"type":"object","properties":{"name":{"type":"string"},"id":{"type":"string"},"ops":{"type":"array","items":{"type":"object","properties":{"type":{"type":"string"}},"required":["type"]}}},"required":["ops"]}
+        """;
+    private static final String SCHEMA_BUILD_MACRO_CASTLE = """
+        {"type":"object","properties":{"style":{"type":"string"},"width":{"type":"integer","minimum":9,"maximum":65},"depth":{"type":"integer","minimum":9,"maximum":65},"wall_height":{"type":"integer","minimum":4,"maximum":24},"tower_count":{"type":"integer","minimum":0,"maximum":8},"keep_floors":{"type":"integer","minimum":1,"maximum":6},"palette":{"type":"object","additionalProperties":{"type":"string"}},"anchor":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}},"required":["x","y","z"]},"use_flat_site":{"type":"boolean"},"execute":{"type":"boolean"},"mode":{"type":"string","enum":["creative","survival"]}}}
+        """;
+    private static final String SCHEMA_EXECUTE_BLUEPRINT = """
+        {"type":"object","properties":{"blueprint_id":{"type":"string"},"anchor":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}},"required":["x","y","z"]},"mode":{"type":"string","enum":["creative","survival"]}},"required":["blueprint_id"]}
+        """;
+    private static final String SCHEMA_EXPORT_BLUEPRINT = """
+        {"type":"object","properties":{"blueprint_id":{"type":"string"},"filename":{"type":"string"},"format":{"type":"string","enum":["json","schem_v2","schem_v3"]}},"required":["blueprint_id","filename","format"]}
+        """;
+    private static final String SCHEMA_IMPORT_BLUEPRINT = """
+        {"type":"object","properties":{"filename":{"type":"string"},"format":{"type":"string","enum":["auto","json","schem_v2","schem_v3"]}},"required":["filename"]}
+        """;
 
     private CoreMcpTools() {
     }
 
     public static void register(AddonRegistry registry, Mine3DWorldBridge bridge, McpServerConfig config) {
+        register(registry, bridge, config, new BlueprintStore());
+    }
+
+    public static void register(
+        AddonRegistry registry,
+        Mine3DWorldBridge bridge,
+        McpServerConfig config,
+        BlueprintStore blueprintStore
+    ) {
         Objects.requireNonNull(registry, "registry");
         Objects.requireNonNull(bridge, "bridge");
         Objects.requireNonNull(config, "config");
+        Objects.requireNonNull(blueprintStore, "blueprintStore");
 
         Gson spatialGson = SpatialJson.createGson();
+        Gson builderGson = BuilderJson.createGson();
         ChatSafetyGuard chatGuard = new ChatSafetyGuard(config.maxChatLength(), config.allowedChatCommands());
 
         List<ToolDescriptor> sensorTools = List.of(
@@ -108,7 +164,8 @@ public final class CoreMcpTools {
             new ToolDescriptor("find_flat_site", "Finds a flat buildable site in the current dimension.", SCHEMA_FIND_FLAT_SITE.trim()),
             new ToolDescriptor("tag_landmark", "Creates or updates a named landmark in spatial memory.", SCHEMA_TAG_LANDMARK.trim()),
             new ToolDescriptor("get_inventory_and_status", "Returns current player vitals, pose, and inventory.", SCHEMA_EMPTY.trim()),
-            new ToolDescriptor("get_body_status", "Returns the current autonomous body controller status.", SCHEMA_EMPTY.trim())
+            new ToolDescriptor("get_body_status", "Returns the current autonomous body controller status.", SCHEMA_EMPTY.trim()),
+            new ToolDescriptor("get_build_progress", "Returns current blueprint build progress and undo stack depth.", SCHEMA_EMPTY.trim())
         );
 
         registry.registerSensor(new Mine3DSensorAddon() {
@@ -135,6 +192,7 @@ public final class CoreMcpTools {
                         case "tag_landmark" -> handleTagLandmark(bridge, spatialGson, args);
                         case "get_inventory_and_status" -> handleGetStatus(bridge);
                         case "get_body_status" -> handleGetBodyStatus(bridge);
+                        case "get_build_progress" -> handleGetBuildProgress(bridge);
                         default -> ToolResult.failure("Unknown sensor tool: " + toolName, "UNKNOWN_TOOL");
                     };
                 } catch (IllegalArgumentException | JsonParseException e) {
@@ -149,7 +207,13 @@ public final class CoreMcpTools {
             new ToolDescriptor("follow_entity", "Submits a goal to follow an entity at a target distance.", SCHEMA_FOLLOW_ENTITY.trim()),
             new ToolDescriptor("explore_radius", "Submits a goal to explore within a radius around a center position.", SCHEMA_EXPLORE_RADIUS.trim()),
             new ToolDescriptor("gather_resource", "Submits a goal to gather a resource item up to a count.", SCHEMA_GATHER_RESOURCE.trim()),
-            new ToolDescriptor("stop_action", "Stops the currently active autonomous body action.", SCHEMA_EMPTY.trim())
+            new ToolDescriptor("stop_action", "Stops the currently active autonomous body action.", SCHEMA_EMPTY.trim()),
+            new ToolDescriptor("plan_blueprint", "Compiles GeometryOp DSL ops (x,y,z pos keys, BlockStateSpec objects) into a cached blueprint.", SCHEMA_PLAN_BLUEPRINT.trim()),
+            new ToolDescriptor("build_macro_castle", "Generates a parametric castle blueprint and optionally executes it.", SCHEMA_BUILD_MACRO_CASTLE.trim()),
+            new ToolDescriptor("execute_blueprint", "Executes a cached blueprint in creative mode (survival arrives in Milestone 5).", SCHEMA_EXECUTE_BLUEPRINT.trim()),
+            new ToolDescriptor("undo_last_creative_build", "Undoes the most recent creative blueprint build.", SCHEMA_EMPTY.trim()),
+            new ToolDescriptor("export_blueprint", "Exports a cached blueprint to json, schem_v2, or schem_v3 in the schematics directory.", SCHEMA_EXPORT_BLUEPRINT.trim()),
+            new ToolDescriptor("import_blueprint", "Imports a blueprint from json or Sponge schematic format into the blueprint cache.", SCHEMA_IMPORT_BLUEPRINT.trim())
         );
 
         registry.registerAction(new Mine3DActionAddon() {
@@ -174,6 +238,12 @@ public final class CoreMcpTools {
                         case "explore_radius" -> handleExploreRadius(bridge, args);
                         case "gather_resource" -> handleGatherResource(bridge, args);
                         case "stop_action" -> bridge.stopAction();
+                        case "plan_blueprint" -> handlePlanBlueprint(builderGson, blueprintStore, args);
+                        case "build_macro_castle" -> handleBuildMacroCastle(bridge, blueprintStore, args);
+                        case "execute_blueprint" -> handleExecuteBlueprint(bridge, blueprintStore, args);
+                        case "undo_last_creative_build" -> bridge.undoLastCreativeBuild();
+                        case "export_blueprint" -> handleExportBlueprint(bridge, blueprintStore, args);
+                        case "import_blueprint" -> handleImportBlueprint(bridge, blueprintStore, args);
                         default -> ToolResult.failure("Unknown action tool: " + toolName, "UNKNOWN_TOOL");
                     };
                 } catch (IllegalArgumentException | JsonParseException e) {
@@ -394,6 +464,208 @@ public final class CoreMcpTools {
         return ToolResult.success("Body status captured", BridgeJson.bodyStatus(bridge.bodyStatus()).toString());
     }
 
+    private static ToolResult handleGetBuildProgress(Mine3DWorldBridge bridge) {
+        return ToolResult.success("Build progress captured", BridgeJson.buildProgress(bridge.buildProgress()).toString());
+    }
+
+    private static ToolResult handlePlanBlueprint(Gson builderGson, BlueprintStore blueprintStore, JsonObject args) {
+        if (!hasNonNull(args, "ops") || !args.get("ops").isJsonArray()) {
+            throw new IllegalArgumentException("ops must be a JSON array");
+        }
+        String id = hasNonNull(args, "id")
+            ? requireNonBlankString(args, "id")
+            : "bp-" + UUID.randomUUID().toString().substring(0, 8);
+        String name = hasNonNull(args, "name")
+            ? requireNonBlankString(args, "name")
+            : "Planned Blueprint";
+        List<GeometryOp> ops = new ArrayList<>();
+        for (JsonElement element : args.getAsJsonArray("ops")) {
+            if (!element.isJsonObject()) {
+                throw new IllegalArgumentException("Each op must be a JSON object");
+            }
+            ops.add(builderGson.fromJson(element, GeometryOp.class));
+        }
+        Blueprint blueprint = BlueprintCompiler.compile(id, name, ops);
+        blueprintStore.put(blueprint);
+        JsonObject summary = BridgeJson.blueprintSummary(blueprint, MaterialManifest.fromBlueprint(blueprint));
+        return ToolResult.success("Blueprint planned: " + blueprint.id(), summary.toString());
+    }
+
+    private static ToolResult handleBuildMacroCastle(
+        Mine3DWorldBridge bridge,
+        BlueprintStore blueprintStore,
+        JsonObject args
+    ) {
+        String style = hasNonNull(args, "style") ? requireNonBlankString(args, "style") : "medieval";
+        int width = parseIntInRange(args, "width", DEFAULT_CASTLE_SIZE, MIN_CASTLE_SIZE, MAX_CASTLE_SIZE);
+        int depth = parseIntInRange(args, "depth", DEFAULT_CASTLE_SIZE, MIN_CASTLE_SIZE, MAX_CASTLE_SIZE);
+        int wallHeight = parseIntInRange(args, "wall_height", DEFAULT_CASTLE_WALL_HEIGHT, MIN_CASTLE_WALL_HEIGHT, MAX_CASTLE_WALL_HEIGHT);
+        int towerCount = parseIntInRange(args, "tower_count", DEFAULT_CASTLE_TOWERS, 0, MAX_CASTLE_TOWERS);
+        int keepFloors = parseIntInRange(args, "keep_floors", DEFAULT_CASTLE_KEEP_FLOORS, MIN_CASTLE_KEEP_FLOORS, MAX_CASTLE_KEEP_FLOORS);
+        Map<String, String> palette = parseStringMap(args, "palette");
+        boolean useFlatSite = hasNonNull(args, "use_flat_site") && args.get("use_flat_site").getAsBoolean();
+        boolean execute = !hasNonNull(args, "execute") || args.get("execute").getAsBoolean();
+        String mode = parseBuildMode(args);
+
+        CastleSpec spec = new CastleSpec(style, width, depth, wallHeight, towerCount, keepFloors, palette);
+        Blueprint blueprint = CastleMacro.generate(spec);
+        blueprintStore.put(blueprint);
+        JsonObject summary = BridgeJson.blueprintSummary(blueprint, MaterialManifest.fromBlueprint(blueprint));
+
+        if (!execute) {
+            summary.addProperty("executed", false);
+            return ToolResult.success("Castle planned: " + blueprint.id(), summary.toString());
+        }
+        if ("survival".equals(mode)) {
+            return blueprintError(
+                "NOT_IMPLEMENTED_YET",
+                "Survival builder arrives in Milestone 5",
+                blueprint.id()
+            );
+        }
+        if (!bridge.isWorldReady()) {
+            return worldNotReady();
+        }
+        BlockPos3i anchor;
+        if (hasObject(args, "anchor")) {
+            anchor = parsePos(args.getAsJsonObject("anchor"));
+        } else if (useFlatSite) {
+            Optional<DimensionId> dimOpt = currentDimension(bridge);
+            if (dimOpt.isEmpty()) {
+                return worldNotReady();
+            }
+            Optional<BlockPos3i> site = bridge.spatialStore().findFlatSite(
+                dimOpt.get(), spec.width(), spec.depth(), CASTLE_FLAT_SITE_MAX_SLOPE
+            );
+            if (site.isEmpty()) {
+                return blueprintError(
+                    "NO_FLAT_SITE",
+                    "No flat site found for castle footprint " + spec.width() + "x" + spec.depth(),
+                    blueprint.id()
+                );
+            }
+            anchor = site.get();
+        } else {
+            Optional<BlockPos3i> forward = offsetForward(bridge, CASTLE_FORWARD_OFFSET);
+            if (forward.isEmpty()) {
+                return worldNotReady();
+            }
+            anchor = forward.get();
+        }
+
+        ToolResult execResult = bridge.executeCreativeBlueprint(blueprint, anchor);
+        if (!execResult.ok()) {
+            return execResult;
+        }
+        mergeJsonObjectIfAbsent(summary, execResult.payloadJson());
+        summary.add("anchor", BridgeJson.pos(anchor));
+        summary.addProperty("mode", "creative");
+        summary.addProperty("executed", true);
+        return ToolResult.success(execResult.summary(), summary.toString());
+    }
+
+    private static ToolResult handleExecuteBlueprint(
+        Mine3DWorldBridge bridge,
+        BlueprintStore blueprintStore,
+        JsonObject args
+    ) {
+        String blueprintId = requireNonBlankString(args, "blueprint_id");
+        Optional<Blueprint> blueprintOpt = blueprintStore.get(blueprintId);
+        if (blueprintOpt.isEmpty()) {
+            return ToolResult.failure("Blueprint not found: " + blueprintId, "BLUEPRINT_NOT_FOUND");
+        }
+        String mode = parseBuildMode(args);
+        if ("survival".equals(mode)) {
+            return ToolResult.failure("Survival builder arrives in Milestone 5", "NOT_IMPLEMENTED_YET");
+        }
+        if (!bridge.isWorldReady()) {
+            return worldNotReady();
+        }
+        BlockPos3i anchor;
+        if (hasObject(args, "anchor")) {
+            anchor = parsePos(args.getAsJsonObject("anchor"));
+        } else {
+            Optional<BlockPos3i> forward = offsetForward(bridge, BLUEPRINT_FORWARD_OFFSET);
+            if (forward.isEmpty()) {
+                return worldNotReady();
+            }
+            anchor = forward.get();
+        }
+        ToolResult execResult = bridge.executeCreativeBlueprint(blueprintOpt.get(), anchor);
+        if (!execResult.ok()) {
+            return execResult;
+        }
+        JsonObject payload = new JsonObject();
+        mergeJsonObjectIfAbsent(payload, execResult.payloadJson());
+        if (!payload.has("blueprintId")) {
+            payload.addProperty("blueprintId", blueprintId);
+        }
+        if (!payload.has("anchor")) {
+            payload.add("anchor", BridgeJson.pos(anchor));
+        }
+        if (!payload.has("mode")) {
+            payload.addProperty("mode", "creative");
+        }
+        return ToolResult.success(execResult.summary(), payload.toString());
+    }
+
+    private static ToolResult handleExportBlueprint(
+        Mine3DWorldBridge bridge,
+        BlueprintStore blueprintStore,
+        JsonObject args
+    ) {
+        String blueprintId = requireNonBlankString(args, "blueprint_id");
+        Optional<Blueprint> blueprintOpt = blueprintStore.get(blueprintId);
+        if (blueprintOpt.isEmpty()) {
+            return ToolResult.failure("Blueprint not found: " + blueprintId, "BLUEPRINT_NOT_FOUND");
+        }
+        String filename = requireNonBlankString(args, "filename");
+        String format = requireNonBlankString(args, "format");
+        if (!EXPORT_FORMATS.contains(format)) {
+            throw new IllegalArgumentException("format must be one of json, schem_v2, schem_v3");
+        }
+        SchematicFileStore store = new SchematicFileStore(bridge.schematicsDirectory());
+        try {
+            Path saved = store.save(filename, format, blueprintOpt.get());
+            JsonObject payload = new JsonObject();
+            payload.addProperty("blueprintId", blueprintId);
+            payload.addProperty("filename", saved.getFileName().toString());
+            payload.addProperty("format", format);
+            payload.addProperty("path", saved.toString());
+            return ToolResult.success("Exported blueprint: " + saved.getFileName(), payload.toString());
+        } catch (IllegalArgumentException e) {
+            return ToolResult.failure(e.getMessage(), "INVALID_PATH");
+        } catch (IOException e) {
+            return ToolResult.failure(e.getMessage(), "EXPORT_FAILED");
+        }
+    }
+
+    private static ToolResult handleImportBlueprint(
+        Mine3DWorldBridge bridge,
+        BlueprintStore blueprintStore,
+        JsonObject args
+    ) {
+        String filename = requireNonBlankString(args, "filename");
+        String format = hasNonNull(args, "format") ? requireNonBlankString(args, "format") : "auto";
+        if (!IMPORT_FORMATS.contains(format)) {
+            throw new IllegalArgumentException("format must be one of auto, json, schem_v2, schem_v3");
+        }
+        SchematicFileStore store = new SchematicFileStore(bridge.schematicsDirectory());
+        try {
+            store.resolveSafe(filename);
+        } catch (IllegalArgumentException e) {
+            return ToolResult.failure(e.getMessage(), "INVALID_PATH");
+        }
+        try {
+            Blueprint blueprint = store.load(filename, format);
+            blueprintStore.put(blueprint);
+            JsonObject summary = BridgeJson.blueprintSummary(blueprint, MaterialManifest.fromBlueprint(blueprint));
+            return ToolResult.success("Blueprint imported: " + blueprint.id(), summary.toString());
+        } catch (IOException | JsonParseException | IllegalArgumentException e) {
+            return ToolResult.failure(e.getMessage(), "IMPORT_FAILED");
+        }
+    }
+
     private static ToolResult handleMoveTo(Mine3DWorldBridge bridge, JsonObject args) {
         if (!bridge.isWorldReady()) {
             return worldNotReady();
@@ -497,6 +769,83 @@ public final class CoreMcpTools {
     private static Optional<BlockPos3i> currentPosition(Mine3DWorldBridge bridge) {
         return bridge.currentStatus().map(PlayerStatusSnapshot::position)
             .or(() -> bridge.currentEgoView().map(EgoView::agentPos));
+    }
+
+    private static Optional<Facing> currentFacing(Mine3DWorldBridge bridge) {
+        return bridge.currentStatus().map(PlayerStatusSnapshot::facing)
+            .or(() -> bridge.currentEgoView().map(EgoView::facing));
+    }
+
+    private static Optional<BlockPos3i> offsetForward(Mine3DWorldBridge bridge, int blocks) {
+        Optional<BlockPos3i> posOpt = currentPosition(bridge);
+        Optional<Facing> facingOpt = currentFacing(bridge);
+        if (posOpt.isEmpty() || facingOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        Facing facing = facingOpt.get();
+        return Optional.of(posOpt.get().add(facing.dx() * blocks, 0, facing.dz() * blocks));
+    }
+
+    private static String parseBuildMode(JsonObject args) {
+        if (!hasNonNull(args, "mode")) {
+            return "creative";
+        }
+        String mode = args.get("mode").getAsString();
+        if (!"creative".equals(mode) && !"survival".equals(mode)) {
+            throw new IllegalArgumentException("mode must be 'creative' or 'survival'");
+        }
+        return mode;
+    }
+
+    private static int parseIntInRange(JsonObject args, String key, int defaultValue, int min, int max) {
+        int value = hasNonNull(args, key) ? args.get(key).getAsInt() : defaultValue;
+        if (value < min || value > max) {
+            throw new IllegalArgumentException(key + " must be between " + min + " and " + max);
+        }
+        return value;
+    }
+
+    private static Map<String, String> parseStringMap(JsonObject args, String key) {
+        if (!hasNonNull(args, key)) {
+            return Map.of();
+        }
+        if (!args.get(key).isJsonObject()) {
+            throw new IllegalArgumentException(key + " must be a JSON object");
+        }
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        for (Map.Entry<String, JsonElement> entry : args.getAsJsonObject(key).entrySet()) {
+            JsonElement value = entry.getValue();
+            if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+                throw new IllegalArgumentException(key + "." + entry.getKey() + " must be a string");
+            }
+            map.put(entry.getKey(), value.getAsString());
+        }
+        return map;
+    }
+
+    private static void mergeJsonObjectIfAbsent(JsonObject target, String payloadJson) {
+        if (payloadJson == null || payloadJson.isBlank()) {
+            return;
+        }
+        try {
+            JsonElement parsed = JsonParser.parseString(payloadJson);
+            if (parsed.isJsonObject()) {
+                for (Map.Entry<String, JsonElement> entry : parsed.getAsJsonObject().entrySet()) {
+                    if (!target.has(entry.getKey())) {
+                        target.add(entry.getKey(), entry.getValue());
+                    }
+                }
+            }
+        } catch (JsonParseException ignored) {
+        }
+    }
+
+    private static ToolResult blueprintError(String errorCode, String message, String blueprintId) {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("errorCode", errorCode);
+        payload.addProperty("message", message);
+        payload.addProperty("blueprintId", blueprintId);
+        return new ToolResult(false, message, payload.toString(), errorCode);
     }
 
     private static JsonObject parseArgsObject(String argsJson) {
