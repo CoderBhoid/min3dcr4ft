@@ -32,3 +32,9 @@ crash-reports/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local agent memory & runtime data
+.aif/
+*.spatial.json.gz
+mine3d/
+
