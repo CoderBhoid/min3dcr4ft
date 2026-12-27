@@ -34,6 +34,7 @@ Defaults created on first launch:
 - `autoDisablePauseOnLostFocus`: `true` (disables singleplayer pause only while an MCP session is active, then restores your previous setting)
 - `allowedChatCommands`: `[]` (slash commands are blocked unless explicitly allowlisted)
 - `naturalLookEnabled`: `true`, `aimToleranceDegrees`: `4.5`, `settleTicksBeforeAct`: `1`, `postActHoldTicks`: `3`
+- `parkourEnabled`: `true`, `bridgingEnabled`: `true`, `bridgeStyle`: `"ninja"` (`"ninja"` | `"safe"`), `bridgeHumanJitterTicks`: `1`, `bridgeBlockWhitelist`: expendable blocks only (`cobblestone`, `dirt`, `stone`, planks, etc.)
 
 ### Verify readiness
 Poll until `worldReady` is `true`:
@@ -79,7 +80,7 @@ Expected JSON: `{"ok":true,"worldReady":true,"activeSessions":0,"port":8080}`.
 
 ### 4. Navigate, Manage Inventory & Survive
 Issue high-level goals instead of per-tick keypresses:
-- `move_to`: pathfind to `[x, y, z]` (optional `arrival_radius`).
+- `move_to`: pathfind to `[x, y, z]` (optional `arrival_radius`). Uses corner-safe diagonals, parkour `JUMP_GAP` (1-block flat/step-up/drop, 2- and 3-block sprint jumps with headroom and pit checks), and `BRIDGE_STEP` across wide chasms (`ninja` 45-degree speedbridge with automatic `SAFE_SNEAK` downgrade over lava or lethal drops; halts crouched with `MISSING_MATERIALS` if bridge blocks hit zero).
 - `explore_radius`: walk expanding rings around a center coordinate.
 - `gather_resource`: locate, auto-equip best tool, walk to, aim, mine, and collect `item_id` up to `count`.
 - `follow_entity`: track an entity UUID from `get_ego_view` at `distance`.
