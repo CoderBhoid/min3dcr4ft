@@ -51,6 +51,67 @@ public record BlockStateSpec(String blockId, SortedMap<String, String> propertie
         return new BlockStateSpec(blockId, new TreeMap<>(properties));
     }
 
+    public static BlockStateSpec parseCanonical(String canonical) {
+        if (canonical == null || canonical.isBlank()) {
+            throw new IllegalArgumentException("canonical block state must not be blank");
+        }
+        int open = canonical.indexOf('[');
+        int close = canonical.indexOf(']');
+        String rawId;
+        TreeMap<String, String> parsedProps = new TreeMap<>();
+        if (open == -1 && close == -1) {
+            rawId = canonical;
+        } else {
+            if (open <= 0 || close != canonical.length() - 1
+                || canonical.indexOf('[', open + 1) != -1
+                || canonical.indexOf(']') != close) {
+                throw new IllegalArgumentException("Malformed brackets in block state: " + canonical);
+            }
+            rawId = canonical.substring(0, open);
+            String propsStr = canonical.substring(open + 1, close);
+            if (propsStr.isEmpty()) {
+                throw new IllegalArgumentException("Empty property list in block state: " + canonical);
+            }
+            for (String entry : propsStr.split(",", -1)) {
+                int eq = entry.indexOf('=');
+                if (eq <= 0 || eq == entry.length() - 1 || entry.indexOf('=', eq + 1) != -1) {
+                    throw new IllegalArgumentException("Malformed property entry '" + entry + "' in: " + canonical);
+                }
+                String key = entry.substring(0, eq);
+                String value = entry.substring(eq + 1);
+                if (key.isBlank() || value.isBlank() || hasWhitespace(key) || hasWhitespace(value)) {
+                    throw new IllegalArgumentException("Invalid property '" + entry + "' in: " + canonical);
+                }
+                if (parsedProps.put(key, value) != null) {
+                    throw new IllegalArgumentException("Duplicate property '" + key + "' in: " + canonical);
+                }
+            }
+        }
+        if (rawId.isBlank() || hasWhitespace(rawId)) {
+            throw new IllegalArgumentException("Invalid block id in: " + canonical);
+        }
+        int colon = rawId.indexOf(':');
+        String normalizedId;
+        if (colon == -1) {
+            normalizedId = "minecraft:" + rawId;
+        } else {
+            if (colon == 0 || colon == rawId.length() - 1 || rawId.indexOf(':', colon + 1) != -1) {
+                throw new IllegalArgumentException("Invalid namespaced block id in: " + canonical);
+            }
+            normalizedId = rawId;
+        }
+        return new BlockStateSpec(normalizedId, parsedProps);
+    }
+
+    private static boolean hasWhitespace(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isWhitespace(s.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public BlockStateSpec withProperty(String key, String value) {
         TreeMap<String, String> copy = new TreeMap<>(properties);
         copy.put(key, value);
