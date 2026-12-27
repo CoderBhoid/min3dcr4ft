@@ -38,6 +38,10 @@ public interface Mine3DWorldBridge {
 
     ToolResult executeCreativeBlueprint(Blueprint blueprint, BlockPos3i anchor);
 
+    ToolResult executeSurvivalBlueprint(Blueprint blueprint, BlockPos3i anchor);
+
+    ToolResult resumeSurvivalBuild();
+
     ToolResult undoLastCreativeBuild();
 
     BuildProgressSnapshot buildProgress();

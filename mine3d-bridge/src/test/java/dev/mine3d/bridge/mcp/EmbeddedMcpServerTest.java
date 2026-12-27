@@ -85,7 +85,7 @@ class EmbeddedMcpServerTest {
     }
 
     @Test
-    void servesMcpLifecycleAllTwentyOneToolsSseRateLimitAndReleasesPort() throws Exception {
+    void servesMcpLifecycleAllTwentyTwoToolsSseRateLimitAndReleasesPort() throws Exception {
         FakeWorldBridge bridge = new FakeWorldBridge(schematicsDir);
         AddonRegistry registry = new AddonRegistry();
         McpServerConfig config = new McpServerConfig(
@@ -157,11 +157,21 @@ class EmbeddedMcpServerTest {
             JsonArray tools = JsonParser.parseString(listResp.body()).getAsJsonObject()
                 .getAsJsonObject("result").getAsJsonArray("tools");
             Set<String> toolNames = new java.util.HashSet<>();
+            JsonObject exportSchema = null;
+            JsonObject importSchema = null;
             for (JsonElement el : tools) {
                 JsonObject obj = el.getAsJsonObject();
-                toolNames.add(obj.get("name").getAsString());
+                String name = obj.get("name").getAsString();
+                toolNames.add(name);
+                JsonObject schema = obj.getAsJsonObject("inputSchema");
                 assertTrue(obj.get("inputSchema").isJsonObject());
+                if ("export_blueprint".equals(name)) {
+                    exportSchema = schema;
+                } else if ("import_blueprint".equals(name)) {
+                    importSchema = schema;
+                }
             }
+            assertEquals(22, toolNames.size());
             assertEquals(Set.of(
                 "get_ego_view",
                 "query_spatial_map",
@@ -181,10 +191,15 @@ class EmbeddedMcpServerTest {
                 "plan_blueprint",
                 "build_macro_castle",
                 "execute_blueprint",
+                "resume_survival_build",
                 "undo_last_creative_build",
                 "export_blueprint",
                 "import_blueprint"
             ), toolNames);
+            assertNotNull(exportSchema);
+            assertNotNull(importSchema);
+            assertTrue(enumContains(exportSchema.getAsJsonObject("properties").getAsJsonObject("format").getAsJsonArray("enum"), "litematic"));
+            assertTrue(enumContains(importSchema.getAsJsonObject("properties").getAsJsonObject("format").getAsJsonArray("enum"), "litematic"));
 
             JsonObject egoCompactResult = callToolRaw(client, base, sessionId, 10, "get_ego_view", "{}");
             assertFalse(egoCompactResult.get("isError").getAsBoolean());
@@ -426,24 +441,52 @@ class EmbeddedMcpServerTest {
             assertTrue(castleExec.get("blockCount").getAsInt() > 0);
             assertTrue(castleExec.getAsJsonObject("materials").size() > 0);
 
-            JsonObject castleSurvival = callToolRaw(client, base, sessionId, 14, "build_macro_castle",
+            JsonObject castleSurvivalPlanOnly = callToolOk(client, base, sessionId, 140, "build_macro_castle",
+                "{\"style\":\"fort\",\"width\":15,\"depth\":15,\"execute\":false,\"mode\":\"survival\"}");
+            String survivalPlanOnlyId = castleSurvivalPlanOnly.get("blueprintId").getAsString();
+            assertFalse(castleSurvivalPlanOnly.get("executed").getAsBoolean());
+            assertTrue(blueprintStore.get(survivalPlanOnlyId).isPresent());
+            assertEquals(0, bridge.survivalExecuteCalls.get());
+
+            JsonObject castleSurvival = callToolOk(client, base, sessionId, 14, "build_macro_castle",
                 "{\"style\":\"fort\",\"width\":15,\"depth\":15,\"execute\":true,\"mode\":\"survival\"}");
-            assertTrue(castleSurvival.get("isError").getAsBoolean());
-            String castleSurvivalText = castleSurvival.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
-            assertTrue(castleSurvivalText.contains("NOT_IMPLEMENTED_YET"), castleSurvivalText);
-            String survivalCastleId = castleSurvival.getAsJsonObject("structuredContent").get("blueprintId").getAsString();
+            String survivalCastleId = castleSurvival.get("blueprintId").getAsString();
             assertTrue(blueprintStore.get(survivalCastleId).isPresent());
             assertEquals(1, bridge.executeCalls.get());
+            assertEquals(1, bridge.survivalExecuteCalls.get());
+            assertEquals(survivalCastleId, bridge.lastSurvivalBlueprint.get().id());
+            assertEquals(new BlockPos3i(8, 64, 3), bridge.lastSurvivalAnchor.get());
+            assertEquals("sjob-1", castleSurvival.get("jobId").getAsString());
+            assertEquals("survival", castleSurvival.get("mode").getAsString());
+            assertTrue(castleSurvival.get("executed").getAsBoolean());
+            assertEquals(8, castleSurvival.getAsJsonObject("anchor").get("x").getAsInt());
 
             JsonObject missingBp = callToolRaw(client, base, sessionId, 15, "execute_blueprint",
                 "{\"blueprint_id\":\"does-not-exist\"}");
             assertTrue(missingBp.get("isError").getAsBoolean());
             assertTrue(missingBp.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("BLUEPRINT_NOT_FOUND"));
 
-            JsonObject survivalExec = callToolRaw(client, base, sessionId, 16, "execute_blueprint",
+            JsonObject survivalExec = callToolOk(client, base, sessionId, 16, "execute_blueprint",
                 "{\"blueprint_id\":\"cabin-1\",\"mode\":\"survival\"}");
-            assertTrue(survivalExec.get("isError").getAsBoolean());
-            assertTrue(survivalExec.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("NOT_IMPLEMENTED_YET"));
+            assertEquals(1, bridge.executeCalls.get());
+            assertEquals(2, bridge.survivalExecuteCalls.get());
+            assertEquals("cabin-1", bridge.lastSurvivalBlueprint.get().id());
+            assertEquals(new BlockPos3i(6, 64, 3), bridge.lastSurvivalAnchor.get());
+            assertEquals("sjob-2", survivalExec.get("jobId").getAsString());
+            assertEquals("cabin-1", survivalExec.get("blueprintId").getAsString());
+            assertEquals("survival", survivalExec.get("mode").getAsString());
+
+            bridge.nextResumeResult.set(ToolResult.failure("No saved survival build", "NO_SAVED_BUILD"));
+            JsonObject resumeMissing = callToolRaw(client, base, sessionId, 161, "resume_survival_build", "{}");
+            assertTrue(resumeMissing.get("isError").getAsBoolean());
+            assertTrue(resumeMissing.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("NO_SAVED_BUILD"));
+            assertEquals(1, bridge.resumeCalls.get());
+
+            bridge.nextResumeResult.set(ToolResult.success("Resumed survival build", "{\"jobId\":\"sjob-2\",\"resumed\":true}"));
+            JsonObject resumeOk = callToolOk(client, base, sessionId, 162, "resume_survival_build", "{}");
+            assertTrue(resumeOk.get("resumed").getAsBoolean());
+            assertEquals("sjob-2", resumeOk.get("jobId").getAsString());
+            assertEquals(2, bridge.resumeCalls.get());
 
             JsonObject creativeExec = callToolOk(client, base, sessionId, 17, "execute_blueprint",
                 "{\"blueprint_id\":\"cabin-1\",\"mode\":\"creative\"}");
@@ -478,10 +521,20 @@ class EmbeddedMcpServerTest {
             assertTrue(traversalExport.get("isError").getAsBoolean());
             assertTrue(traversalExport.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("INVALID_PATH"));
 
+            JsonObject traversalLitematicExport = callToolRaw(client, base, sessionId, 211, "export_blueprint",
+                "{\"blueprint_id\":\"cabin-1\",\"filename\":\"../bad.litematic\",\"format\":\"litematic\"}");
+            assertTrue(traversalLitematicExport.get("isError").getAsBoolean());
+            assertTrue(traversalLitematicExport.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("INVALID_PATH"));
+
             JsonObject traversalImport = callToolRaw(client, base, sessionId, 22, "import_blueprint",
                 "{\"filename\":\"../escape.schem\",\"format\":\"auto\"}");
             assertTrue(traversalImport.get("isError").getAsBoolean());
             assertTrue(traversalImport.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("INVALID_PATH"));
+
+            JsonObject traversalLitematicImport = callToolRaw(client, base, sessionId, 221, "import_blueprint",
+                "{\"filename\":\"../bad.litematic\",\"format\":\"auto\"}");
+            assertTrue(traversalLitematicImport.get("isError").getAsBoolean());
+            assertTrue(traversalLitematicImport.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("INVALID_PATH"));
 
             JsonObject missingImport = callToolRaw(client, base, sessionId, 23, "import_blueprint",
                 "{\"filename\":\"missing.schem\",\"format\":\"auto\"}");
@@ -491,7 +544,8 @@ class EmbeddedMcpServerTest {
             for (String[] spec : new String[][]{
                 {"cabin-json.json", "json"},
                 {"cabin-v2.schem", "schem_v2"},
-                {"cabin-v3.schem", "schem_v3"}
+                {"cabin-v3.schem", "schem_v3"},
+                {"cabin-lite.litematic", "litematic"}
             }) {
                 String filename = spec[0];
                 String format = spec[1];
@@ -515,7 +569,29 @@ class EmbeddedMcpServerTest {
                     assertTrue(freshStore.get("cabin-1").isPresent());
                 }
             }
+
+            BlueprintStore explicitLitematicStore = new BlueprintStore();
+            AddonRegistry explicitLitematicRegistry = new AddonRegistry();
+            CoreMcpTools.register(explicitLitematicRegistry, bridge, config, explicitLitematicStore);
+            try (EmbeddedMcpServer importServer = new EmbeddedMcpServer(config, explicitLitematicRegistry, bridge, new SseEventHub(4))) {
+                importServer.start();
+                URI importBase = URI.create("http://127.0.0.1:" + importServer.boundPort());
+                JsonObject imported = callToolOk(client, importBase, null, 41, "import_blueprint",
+                    "{\"filename\":\"cabin-lite.litematic\",\"format\":\"litematic\"}");
+                assertEquals("cabin-1", imported.get("blueprintId").getAsString());
+                assertEquals(planned.get("blockCount").getAsInt(), imported.get("blockCount").getAsInt());
+                assertTrue(explicitLitematicStore.get("cabin-1").isPresent());
+            }
         }
+    }
+
+    private static boolean enumContains(JsonArray arr, String expected) {
+        for (JsonElement el : arr) {
+            if (expected.equals(el.getAsString())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static List<String> readSseFrame(BufferedReader reader) throws Exception {
@@ -584,9 +660,16 @@ class EmbeddedMcpServerTest {
         final AtomicReference<Goal> lastGoal = new AtomicReference<>();
         final AtomicInteger stopActionCalls = new AtomicInteger();
         final AtomicInteger executeCalls = new AtomicInteger();
+        final AtomicInteger survivalExecuteCalls = new AtomicInteger();
+        final AtomicInteger resumeCalls = new AtomicInteger();
         final AtomicInteger undoCalls = new AtomicInteger();
         final AtomicReference<Blueprint> lastExecutedBlueprint = new AtomicReference<>();
         final AtomicReference<BlockPos3i> lastExecutedAnchor = new AtomicReference<>();
+        final AtomicReference<Blueprint> lastSurvivalBlueprint = new AtomicReference<>();
+        final AtomicReference<BlockPos3i> lastSurvivalAnchor = new AtomicReference<>();
+        final AtomicReference<ToolResult> nextResumeResult = new AtomicReference<>(
+            ToolResult.failure("No saved survival build", "NO_SAVED_BUILD")
+        );
         final AtomicReference<BodyStatusSnapshot> currentBodyStatus = new AtomicReference<>(
             new BodyStatusSnapshot("IDLE", "none", null, 0, 0, null, null, 0L)
         );
@@ -716,6 +799,20 @@ class EmbeddedMcpServerTest {
             lastExecutedBlueprint.set(blueprint);
             lastExecutedAnchor.set(anchor);
             return ToolResult.success("Executed blueprint", "{\"jobId\":\"job-" + n + "\",\"accepted\":true}");
+        }
+
+        @Override
+        public ToolResult executeSurvivalBlueprint(Blueprint blueprint, BlockPos3i anchor) {
+            int n = survivalExecuteCalls.incrementAndGet();
+            lastSurvivalBlueprint.set(blueprint);
+            lastSurvivalAnchor.set(anchor);
+            return ToolResult.success("Queued survival blueprint", "{\"jobId\":\"sjob-" + n + "\",\"accepted\":true}");
+        }
+
+        @Override
+        public ToolResult resumeSurvivalBuild() {
+            resumeCalls.incrementAndGet();
+            return nextResumeResult.get();
         }
 
         @Override

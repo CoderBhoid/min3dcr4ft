@@ -79,8 +79,8 @@ public final class CoreMcpTools {
     private static final int CASTLE_FORWARD_OFFSET = 6;
     private static final int BLUEPRINT_FORWARD_OFFSET = 4;
     private static final int CASTLE_FLAT_SITE_MAX_SLOPE = 2;
-    private static final Set<String> EXPORT_FORMATS = Set.of("json", "schem_v2", "schem_v3");
-    private static final Set<String> IMPORT_FORMATS = Set.of("auto", "json", "schem_v2", "schem_v3");
+    private static final Set<String> EXPORT_FORMATS = Set.of("json", "schem_v2", "schem_v3", "litematic");
+    private static final Set<String> IMPORT_FORMATS = Set.of("auto", "json", "schem_v2", "schem_v3", "litematic");
 
     private static final String SCHEMA_EMPTY = """
         {"type":"object","properties":{},"additionalProperties":false}
@@ -128,10 +128,10 @@ public final class CoreMcpTools {
         {"type":"object","properties":{"blueprint_id":{"type":"string"},"anchor":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}},"required":["x","y","z"]},"mode":{"type":"string","enum":["creative","survival"]}},"required":["blueprint_id"]}
         """;
     private static final String SCHEMA_EXPORT_BLUEPRINT = """
-        {"type":"object","properties":{"blueprint_id":{"type":"string"},"filename":{"type":"string"},"format":{"type":"string","enum":["json","schem_v2","schem_v3"]}},"required":["blueprint_id","filename","format"]}
+        {"type":"object","properties":{"blueprint_id":{"type":"string"},"filename":{"type":"string"},"format":{"type":"string","enum":["json","schem_v2","schem_v3","litematic"]}},"required":["blueprint_id","filename","format"]}
         """;
     private static final String SCHEMA_IMPORT_BLUEPRINT = """
-        {"type":"object","properties":{"filename":{"type":"string"},"format":{"type":"string","enum":["auto","json","schem_v2","schem_v3"]}},"required":["filename"]}
+        {"type":"object","properties":{"filename":{"type":"string"},"format":{"type":"string","enum":["auto","json","schem_v2","schem_v3","litematic"]}},"required":["filename"]}
         """;
 
     private CoreMcpTools() {
@@ -210,10 +210,11 @@ public final class CoreMcpTools {
             new ToolDescriptor("stop_action", "Stops the currently active autonomous body action.", SCHEMA_EMPTY.trim()),
             new ToolDescriptor("plan_blueprint", "Compiles GeometryOp DSL ops (x,y,z pos keys, BlockStateSpec objects) into a cached blueprint.", SCHEMA_PLAN_BLUEPRINT.trim()),
             new ToolDescriptor("build_macro_castle", "Generates a parametric castle blueprint and optionally executes it.", SCHEMA_BUILD_MACRO_CASTLE.trim()),
-            new ToolDescriptor("execute_blueprint", "Executes a cached blueprint in creative mode (survival arrives in Milestone 5).", SCHEMA_EXECUTE_BLUEPRINT.trim()),
+            new ToolDescriptor("execute_blueprint", "Executes a cached blueprint in creative or survival mode.", SCHEMA_EXECUTE_BLUEPRINT.trim()),
+            new ToolDescriptor("resume_survival_build", "Resumes a paused survival blueprint build from saved progress.", SCHEMA_EMPTY.trim()),
             new ToolDescriptor("undo_last_creative_build", "Undoes the most recent creative blueprint build.", SCHEMA_EMPTY.trim()),
-            new ToolDescriptor("export_blueprint", "Exports a cached blueprint to json, schem_v2, or schem_v3 in the schematics directory.", SCHEMA_EXPORT_BLUEPRINT.trim()),
-            new ToolDescriptor("import_blueprint", "Imports a blueprint from json or Sponge schematic format into the blueprint cache.", SCHEMA_IMPORT_BLUEPRINT.trim())
+            new ToolDescriptor("export_blueprint", "Exports a cached blueprint to json, schem_v2, schem_v3, or litematic in the schematics directory.", SCHEMA_EXPORT_BLUEPRINT.trim()),
+            new ToolDescriptor("import_blueprint", "Imports a blueprint from json, Sponge schematic, or Litematic format into the blueprint cache.", SCHEMA_IMPORT_BLUEPRINT.trim())
         );
 
         registry.registerAction(new Mine3DActionAddon() {
@@ -241,6 +242,7 @@ public final class CoreMcpTools {
                         case "plan_blueprint" -> handlePlanBlueprint(builderGson, blueprintStore, args);
                         case "build_macro_castle" -> handleBuildMacroCastle(bridge, blueprintStore, args);
                         case "execute_blueprint" -> handleExecuteBlueprint(bridge, blueprintStore, args);
+                        case "resume_survival_build" -> bridge.resumeSurvivalBuild();
                         case "undo_last_creative_build" -> bridge.undoLastCreativeBuild();
                         case "export_blueprint" -> handleExportBlueprint(bridge, blueprintStore, args);
                         case "import_blueprint" -> handleImportBlueprint(bridge, blueprintStore, args);
@@ -516,13 +518,6 @@ public final class CoreMcpTools {
             summary.addProperty("executed", false);
             return ToolResult.success("Castle planned: " + blueprint.id(), summary.toString());
         }
-        if ("survival".equals(mode)) {
-            return blueprintError(
-                "NOT_IMPLEMENTED_YET",
-                "Survival builder arrives in Milestone 5",
-                blueprint.id()
-            );
-        }
         if (!bridge.isWorldReady()) {
             return worldNotReady();
         }
@@ -553,13 +548,15 @@ public final class CoreMcpTools {
             anchor = forward.get();
         }
 
-        ToolResult execResult = bridge.executeCreativeBlueprint(blueprint, anchor);
+        ToolResult execResult = "survival".equals(mode)
+            ? bridge.executeSurvivalBlueprint(blueprint, anchor)
+            : bridge.executeCreativeBlueprint(blueprint, anchor);
         if (!execResult.ok()) {
             return execResult;
         }
         mergeJsonObjectIfAbsent(summary, execResult.payloadJson());
         summary.add("anchor", BridgeJson.pos(anchor));
-        summary.addProperty("mode", "creative");
+        summary.addProperty("mode", mode);
         summary.addProperty("executed", true);
         return ToolResult.success(execResult.summary(), summary.toString());
     }
@@ -575,9 +572,6 @@ public final class CoreMcpTools {
             return ToolResult.failure("Blueprint not found: " + blueprintId, "BLUEPRINT_NOT_FOUND");
         }
         String mode = parseBuildMode(args);
-        if ("survival".equals(mode)) {
-            return ToolResult.failure("Survival builder arrives in Milestone 5", "NOT_IMPLEMENTED_YET");
-        }
         if (!bridge.isWorldReady()) {
             return worldNotReady();
         }
@@ -591,7 +585,9 @@ public final class CoreMcpTools {
             }
             anchor = forward.get();
         }
-        ToolResult execResult = bridge.executeCreativeBlueprint(blueprintOpt.get(), anchor);
+        ToolResult execResult = "survival".equals(mode)
+            ? bridge.executeSurvivalBlueprint(blueprintOpt.get(), anchor)
+            : bridge.executeCreativeBlueprint(blueprintOpt.get(), anchor);
         if (!execResult.ok()) {
             return execResult;
         }
@@ -604,7 +600,7 @@ public final class CoreMcpTools {
             payload.add("anchor", BridgeJson.pos(anchor));
         }
         if (!payload.has("mode")) {
-            payload.addProperty("mode", "creative");
+            payload.addProperty("mode", mode);
         }
         return ToolResult.success(execResult.summary(), payload.toString());
     }
@@ -622,7 +618,7 @@ public final class CoreMcpTools {
         String filename = requireNonBlankString(args, "filename");
         String format = requireNonBlankString(args, "format");
         if (!EXPORT_FORMATS.contains(format)) {
-            throw new IllegalArgumentException("format must be one of json, schem_v2, schem_v3");
+            throw new IllegalArgumentException("format must be one of json, schem_v2, schem_v3, litematic");
         }
         SchematicFileStore store = new SchematicFileStore(bridge.schematicsDirectory());
         try {
@@ -648,7 +644,7 @@ public final class CoreMcpTools {
         String filename = requireNonBlankString(args, "filename");
         String format = hasNonNull(args, "format") ? requireNonBlankString(args, "format") : "auto";
         if (!IMPORT_FORMATS.contains(format)) {
-            throw new IllegalArgumentException("format must be one of auto, json, schem_v2, schem_v3");
+            throw new IllegalArgumentException("format must be one of auto, json, schem_v2, schem_v3, litematic");
         }
         SchematicFileStore store = new SchematicFileStore(bridge.schematicsDirectory());
         try {
